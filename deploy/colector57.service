@@ -1,0 +1,17 @@
+[Unit]
+Description=BOT57 collector de liquidaciones (OKX)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/colector57
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/colector57/venv/bin/python -u colector57.py --venue okx
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

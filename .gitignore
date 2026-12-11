@@ -1,0 +1,27 @@
+# --- secretos: nunca al repo ---
+.env
+.env.*
+!.env.example
+
+# --- estado en vivo y bases ---
+state/
+*.db
+*.db-wal
+*.db-shm
+*.pid
+
+# --- datos descargados para backtest (133 MB: velas + OI) ---
+backtest/data/
+
+# --- logs y cachés ---
+*.log
+*.log.*
+__pycache__/
+*.py[cod]
+.cache/
+.chrome/
+.venv/
+venv/
+
+# --- artefactos generados ---
+*.tar.gz

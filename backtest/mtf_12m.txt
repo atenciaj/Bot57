@@ -1,0 +1,23 @@
+=== MTF off ===
+datos: 105120 velas 5m · 365 días · 2025-12-01 → 2026-11-30
+control=none · {"n": 949, "win%": 49.63119072708114, "avgR": -0.15195509592110004, "sumR": -144.20538602912396, "pf": 0.7513630575845994, "best": 3.001520454367414, "worst": -1.241050250000019, "sides": {"LONG": 481, "SHORT": 468}, "avgR_long": -0.1446344376696012, "avgR_short": -0.15947910579069607, "reasons": {"target": 186, "stop": 469, "be": 261, "timeout": 33}}
+por mes · 2025-12: n=100 avgR=-0.216 | 2026-01: n=87 avgR=-0.150 | 2026-02: n=107 avgR=-0.130 | 2026-03: n=108 avgR=-0.238 | 2026-04: n=85 avgR=-0.075 | 2026-05: n=56 avgR=-0.196 | 2026-06: n=79 avgR=-0.204 | 2026-07: n=64 avgR=-0.209 | 2026-08: n=59 avgR=-0.148 | 2026-09: n=61 avgR=-0.021 | 2026-10: n=63 avgR=-0.308 | 2026-11: n=80 avgR=+0.078
+markout (pb a favor tras el fill): {"1": {"n": 949, "mean_bp": 0.68, "median_bp": 1.14, "t": 1.01}, "5": {"n": 949, "mean_bp": 0.99, "median_bp": 1.56, "t": 0.79}, "15": {"n": 949, "mean_bp": 0.95, "median_bp": 2.87, "t": 0.41}, "30": {"n": 949, "mean_bp": 1.38, "median_bp": 1.31, "t": 0.49}, "60": {"n": 949, "mean_bp": 2.64, "median_bp": 4.51, "t": 0.72}}
+=== MTF shadow ===
+datos: 105120 velas 5m · 365 días · 2025-12-01 → 2026-11-30
+— contexto MTF (umbral 0.25) — 1m no existe en datos de 5m; 15m/1h/4h/1d
+  a favor  n= 433 acierto 51.7% · R medio -0.110 · PF 0.81 · L/S 171/262
+  contra   n=  78 acierto 42.3% · R medio -0.262 · PF 0.62 · L/S 59/19
+  lateral  n= 438 acierto 48.9% · R medio -0.174 · PF 0.72 · L/S 251/187
+control=none · {"n": 949, "win%": 49.63119072708114, "avgR": -0.15195509592110004, "sumR": -144.20538602912396, "pf": 0.7513630575845994, "best": 3.001520454367414, "worst": -1.241050250000019, "sides": {"LONG": 481, "SHORT": 468}, "avgR_long": -0.1446344376696012, "avgR_short": -0.15947910579069607, "reasons": {"target": 186, "stop": 469, "be": 261, "timeout": 33}}
+por mes · 2025-12: n=100 avgR=-0.216 | 2026-01: n=87 avgR=-0.150 | 2026-02: n=107 avgR=-0.130 | 2026-03: n=108 avgR=-0.238 | 2026-04: n=85 avgR=-0.075 | 2026-05: n=56 avgR=-0.196 | 2026-06: n=79 avgR=-0.204 | 2026-07: n=64 avgR=-0.209 | 2026-08: n=59 avgR=-0.148 | 2026-09: n=61 avgR=-0.021 | 2026-10: n=63 avgR=-0.308 | 2026-11: n=80 avgR=+0.078
+markout (pb a favor tras el fill): {"1": {"n": 949, "mean_bp": 0.68, "median_bp": 1.14, "t": 1.01}, "5": {"n": 949, "mean_bp": 0.99, "median_bp": 1.56, "t": 0.79}, "15": {"n": 949, "mean_bp": 0.95, "median_bp": 2.87, "t": 0.41}, "30": {"n": 949, "mean_bp": 1.38, "median_bp": 1.31, "t": 0.49}, "60": {"n": 949, "mean_bp": 2.64, "median_bp": 4.51, "t": 0.72}}
+=== MTF enforce ===
+datos: 105120 velas 5m · 365 días · 2025-12-01 → 2026-11-30
+— contexto MTF (umbral 0.25) — 1m no existe en datos de 5m; 15m/1h/4h/1d
+  a favor  n= 469 acierto 51.4% · R medio -0.117 · PF 0.80 · L/S 182/287
+  contra   n=0
+  lateral  n= 441 acierto 49.4% · R medio -0.166 · PF 0.73 · L/S 252/189
+control=none · {"n": 910, "win%": 50.43956043956044, "avgR": -0.1407502593053735, "sumR": -128.08273596788987, "pf": 0.7660459816206853, "best": 2.9864711018725227, "worst": -1.241050250000019, "sides": {"LONG": 434, "SHORT": 476}, "avgR_long": -0.12395339038997763, "avgR_short": -0.15606505155176384, "reasons": {"target": 180, "stop": 442, "be": 255, "timeout": 33}}
+por mes · 2025-12: n=100 avgR=-0.216 | 2026-01: n=85 avgR=-0.092 | 2026-02: n=105 avgR=-0.107 | 2026-03: n=106 avgR=-0.263 | 2026-04: n=84 avgR=-0.061 | 2026-05: n=55 avgR=-0.239 | 2026-06: n=59 avgR=-0.145 | 2026-07: n=61 avgR=-0.263 | 2026-08: n=59 avgR=-0.148 | 2026-09: n=56 avgR=-0.065 | 2026-10: n=62 avgR=-0.199 | 2026-11: n=78 avgR=+0.103
+markout (pb a favor tras el fill): {"1": {"n": 910, "mean_bp": 0.5, "median_bp": 1.14, "t": 0.7}, "5": {"n": 910, "mean_bp": 0.67, "median_bp": 1.67, "t": 0.53}, "15": {"n": 910, "mean_bp": 1.33, "median_bp": 2.68, "t": 0.57}, "30": {"n": 910, "mean_bp": 0.34, "median_bp": 0.39, "t": 0.12}, "60": {"n": 910, "mean_bp": 0.78, "median_bp": 5.07, "t": 0.21}}
