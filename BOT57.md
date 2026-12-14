@@ -735,7 +735,7 @@ Un ciclo pedía el mapa 2–3 veces y los filtros hasta 5: de ~6 s de red a ~2 s
 ### Pruebas (todas en verde, 2026-12-14)
 
 ```
-python tests/test_manage57.py             # 62 comprobaciones: los 13 fallos acumulados
+python tests/test_manage57.py             # 88 comprobaciones: los 21 fallos acumulados
 python tests/test_manual57.py             # todo OK
 python tests/test_reglas_2026_12_12.py    # FALLOS: ninguno
 python tests/test_protector_watch.py      # FALLOS: ninguno
