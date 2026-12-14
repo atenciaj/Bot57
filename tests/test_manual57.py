@@ -39,11 +39,14 @@ def check_true(name, got):
 
 
 def _fin():
+    # Sale SIEMPRE: sin esto, al omitir el bloque del DESK el módulo seguía
+    # ejecutando las líneas siguientes y moría con NameError en `serve`.
     print()
     if fails:
         print("FALLOS:", ", ".join(fails))
         sys.exit(1)
     print("todo OK")
+    sys.exit(0)
 
 
 # ---------------------------------------------------------------- niveles
