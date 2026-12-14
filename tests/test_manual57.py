@@ -18,7 +18,6 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "BOT57"))
-sys.path.insert(0, str(ROOT.parent / "DESK"))
 
 import bot57
 import testnet57
@@ -115,14 +114,25 @@ with patch.object(testnet57, "MANUAL_CMD", cmd_path), \
     check("válido: comando consumido", cmd_path.exists(), False)
 
 # ---------------------------------------------------------------- DESK
-# El panel vive fuera de este repo (BOT_DESK_57/DESK). En un clon limpio de BOT57
-# sus pruebas se omiten en vez de romper la suite.
-sys.path.insert(0, str(ROOT.parent.parent / "BOT_DESK_57" / "DESK"))
-try:
-    import serve  # noqa: E402
-except ImportError:
+# El panel vive fuera de este repo. Se buscan sus copias conocidas; en un clon
+# limpio sin panel las pruebas se omiten en vez de romper la suite.
+_CANDIDATOS = (
+    ROOT.parent / "BOT_DESK_57" / "DESK",           # árbol de trabajo (canónica)
+    ROOT.parent.parent / "bot57-desk" / "DESK",     # clon del repo del panel
+    ROOT.parent.parent / "BOT_DESK_57" / "DESK",
+    ROOT.parent / "DESK",                           # copia suelta antigua
+)
+_DESK = next((p for p in _CANDIDATOS if (p / "serve.py").exists()), None)
+if _DESK is None:
     print("OMITIDO: no encuentro DESK/serve.py; se saltan las pruebas del DESK")
     _fin()
+sys.path.insert(0, str(_DESK))
+try:
+    import serve  # noqa: E402
+except ImportError as e:
+    print(f"OMITIDO: DESK/serve.py en {_DESK} no importa ({e}); se saltan las pruebas")
+    _fin()
+print(f"DESK: usando {_DESK}")
 
 serve.BOT57 = tmp
 serve.MANUAL_CMD = tmp / "manual_order.json"

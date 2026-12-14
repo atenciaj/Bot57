@@ -769,10 +769,17 @@ Un ciclo pedía el mapa 2–3 veces y los filtros hasta 5: de ~6 s de red a ~2 s
 
 ```
 python tests/test_manage57.py             # 88 comprobaciones: los 21 fallos acumulados
-python tests/test_manual57.py             # todo OK
+python tests/test_manual57.py             # 29 comprobaciones (incluye 10 del DESK real)
 python tests/test_reglas_2026_12_12.py    # FALLOS: ninguno
 python tests/test_protector_watch.py      # FALLOS: ninguno
+# total 2026-12-14: 148 comprobaciones, 0 fallos
 ```
+
+`test_manual57.py` busca el panel en `../BOT_DESK_57/DESK`, `../bot57-desk/DESK` y
+`../DESK`, en ese orden, y lo dice en la salida (`DESK: usando …`). Antes apuntaba a
+una ruta inexistente y las 10 pruebas del DESK se omitían siempre: se quedaba verde
+sin haber comprobado nada. La copia canónica es
+`https://github.com/atenciaj/bot57-desk`.
 
 `test_manage57.py` usa un exchange simulado (`unittest.mock`) y un `state/` temporal: no
 toca red ni el estado del bot. Cubre la terna `live|gone|unknown`, el parcial con
