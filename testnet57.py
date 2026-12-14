@@ -45,6 +45,8 @@ PIDFILE = ROOT / "state" / "testnet57.pid"
 HEARTBEAT = ROOT / "state" / "heartbeat57.json"
 LEDGER = ROOT / "state" / "ledger57.csv"
 ALERT_STATE = ROOT / "state" / "alerts57.json"
+HFT_STATE = ROOT / "state" / "hft57.json"
+HFT_TOUCHES = ROOT / "state" / "hft57_touches.csv"
 MANUAL_CMD = ROOT / "state" / "manual_order.json"
 MANUAL_RESULT = ROOT / "state" / "manual_result.json"
 MANUAL_TTL_S = 120
@@ -371,6 +373,40 @@ def sweep_orphans(st: dict) -> None:
                 print(f"Huerfana order cancelada {oid} {o.get('side')} {o.get('type')} {o.get('price')}")
             except Exception as exc:
                 print(f"huerfana order {oid} no cancelada:", str(exc)[:100])
+
+
+def log_hft_touches(sigs: list[dict]) -> None:
+    """Registra cada setup (toque de pool) con el índice HFT vigente (A/B).
+
+    Solo escribe CSV; no altera la lógica de entrada ni el estado del bot.
+    """
+    if not sigs:
+        return
+    try:
+        hf: dict = {}
+        if HFT_STATE.exists():
+            hf = json.loads(HFT_STATE.read_text())
+        nuevo = not HFT_TOUCHES.exists()
+        ahora = int(time.time() * 1000)
+        with HFT_TOUCHES.open("a", encoding="utf-8") as f:
+            if nuevo:
+                f.write("ts,bar_ts,lado,entry,stop,target,zone_from,zone_to,"
+                        "zone_buckets,zone_score,zone_tier,hft_score,hft_state,"
+                        "hft_bar_ts\n")
+            for s in sigs:
+                z = s.get("zone") or {}
+                row = [
+                    ahora, int(s.get("bar_ts") or 0), s.get("side_name"),
+                    s.get("entry"), s.get("stop"), s.get("target"),
+                    round(float(z.get("from") or 0), 2),
+                    round(float(z.get("to") or 0), 2),
+                    z.get("buckets", ""), z.get("score", ""), z.get("tier", ""),
+                    hf.get("score", ""), hf.get("state", ""),
+                    hf.get("bar_ts", ""),
+                ]
+                f.write(",".join("" if x is None else str(x) for x in row) + "\n")
+    except Exception as exc:  # noqa: BLE001
+        print("hft toques aviso:", str(exc)[:120])
 
 
 def heartbeat(loop: bool = True, extra: dict | None = None) -> None:
@@ -1625,6 +1661,8 @@ def main() -> int:
                 save_state(st)
                 st = load_state()
                 fresh = bot57.setups(snap, ks, c)
+                if fresh and bar_ts != int(st.get("last_bar", 0)):
+                    log_hft_touches(fresh)
                 by_side = {s["side_name"]: s for s in refresh + fresh}
                 ss = [s for s in by_side.values()
                       if s["side_name"] not in st["positions"]
