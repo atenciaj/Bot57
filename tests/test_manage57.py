@@ -673,6 +673,42 @@ check("manage: la posición queda con stop_id", bool(st["positions"].get("LONG",
 check("manage: el stop está por debajo de la entrada",
       round(float(stops[0]), 1), 47424.0 if stops else None)
 
+# ---------- 8) manage(): orden FILLED -> promueve y GUARDA stop_id/tp_order_id
+# Regresión del 14-dic: la rama FILLED no marcaba changed=True, el finally no
+# escribía live.json y el ciclo siguiente volvía a promover la orden: dejaba un
+# stop duplicado y reintentaba el TP contra la orden ya viva (-2022).
+st = {"positions": {}, "pending": {"LONG": dict(P1)}, "trades": []}
+saved, stops, tps = [], [], []
+with patch.object(testnet57, "load_state", lambda: st), \
+        patch.object(testnet57, "save_state",
+                     lambda s: saved.append({"positions": dict(s["positions"]),
+                                             "pending": list(s["pending"])})), \
+        patch.object(testnet57, "mode", lambda: True), \
+        patch.object(testnet57, "position", _pos_promovida), \
+        patch.object(testnet57, "filters", lambda s: F), \
+        patch.object(testnet57, "mark", lambda s: 48000.0), \
+        patch.object(testnet57, "order",
+                     lambda s, o: {"status": "FILLED", "executedQty": "0.002",
+                                   "avgPrice": "48000.0", "updateTime": 1797288990810}), \
+        patch.object(testnet57, "stop_place", _stop_espia), \
+        patch.object(testnet57, "tp_place", _tp_espia), \
+        patch.object(testnet57, "algo_exists", lambda a: True), \
+        patch.object(testnet57, "tp_alive", lambda p: False), \
+        patch.object(testnet57, "algo_state", lambda a: "live"), \
+        patch.object(testnet57, "tp_state", lambda p: "live"), \
+        patch.object(testnet57, "alert", lambda *a, **k: None), \
+        patch.object(testnet57, "bot57") as fb:
+    fb.cfg.return_value = C
+    fb.note_pool_fill.side_effect = lambda pool, item, c: pool or []
+    testnet57.manage()
+check("manage FILLED: guarda el estado una vez", len(saved), 1)
+check("manage FILLED: sale de pending", saved[0]["pending"] if saved else None, [])
+check("manage FILLED: posición con stop_id persistido",
+      (saved[0]["positions"].get("LONG") or {}).get("stop_id") if saved else None, 1)
+check("manage FILLED: posición con tp_order_id persistido",
+      (saved[0]["positions"].get("LONG") or {}).get("tp_order_id") if saved else None, 2)
+check("manage FILLED: un solo stop colocado", len(stops), 1)
+
 print()
 print("todo OK" if not fails else f"FALLOS: {fails}")
 sys.exit(1 if fails else 0)

@@ -50,9 +50,17 @@ def pid_alive(pid: int) -> bool:
     if os.name != "nt":
         try:
             os.kill(int(pid), 0)          # señal 0 = solo preguntar si existe
-            return True
         except OSError:
             return False
+        # Un hijo terminado y no recolectado es zombie: kill(0) lo ve "vivo",
+        # pero el bucle ya murió y hay que relanzarlo.
+        try:
+            stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
+            if stat.rsplit(")", 1)[-1].split()[0] == "Z":
+                return False
+        except OSError:
+            return False
+        return True
     try:
         out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                              capture_output=True, text=True, timeout=20).stdout

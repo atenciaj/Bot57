@@ -1077,7 +1077,12 @@ def manage() -> None:
                 continue
             status = o.get("status")
             if status == "FILLED":
-                if not _promote(st, name, o) and not position(name, p["symbol"]):
+                if _promote(st, name, o):
+                    # Guardar aquí: si no, en el `finally` no se escribe el
+                    # stop_id/tp_order_id recién colocados y el ciclo siguiente
+                    # vuelve a promover la misma orden (duplica stop y TP).
+                    changed = True
+                elif not position(name, p["symbol"]):
                     changed = _retire_filled(st, name, p, o) or changed
             elif status == "PARTIALLY_FILLED" and float(o.get("executedQty") or 0) > 0:
                 # Si entró parcial, se cancela el resto y se protege lo ejecutado.
