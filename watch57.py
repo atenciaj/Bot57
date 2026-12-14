@@ -263,7 +263,7 @@ def protect(dry: bool = False, force: bool = False) -> str:
         amt = abs(float(row.get("positionAmt") or 0))
         entry = float(row.get("entryPrice") or 0)
         stops = [a for a in algos if a.get("positionSide") == side
-                 and str(a.get("type") or "").upper().startswith("STOP")]
+                 and str(a.get("orderType") or a.get("type") or "").upper().startswith("STOP")]
         p = (st.get("positions") or {}).get(side)
         if stops:
             _clear(side)

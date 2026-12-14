@@ -735,9 +735,25 @@ def _protect(name: str, p: dict, pos: dict, f: dict, opened_ts: int | None = Non
     # Idempotente: si ya hay stop/TP vivos no se duplican. Un segundo cierre del
     # mismo lado se rechaza con -2022 "ReduceOnly Order is rejected".
     if not (p.get("stop_id") and algo_exists(p["stop_id"])):
-        stop_place(name, p, f, amt, stop, c)
+        try:
+            stop_place(name, p, f, amt, stop, c)
+        except Exception as exc:
+            print(f"_protect {name}: fallo STOP qty={amt} stop={stop} :: {str(exc)[:140]}")
+            raise
     if not tp_alive(p):
-        tp_place(name, p, f, amt, c)
+        try:
+            tp_place(name, p, f, amt, c)
+        except Exception as exc:
+            print(f"_protect {name}: fallo TP qty={amt} target={target} stop_id={p.get('stop_id')} "
+                  f"tp_id={p.get('tp_id')} tp_order_id={p.get('tp_order_id')} :: {str(exc)[:140]}")
+            try:
+                oo = signed("GET", "/fapi/v1/openOrders", {"symbol": p.get("symbol", "BTCUSDT")}) or []
+                al = signed("GET", "/fapi/v1/openAlgoOrders", {}) or []
+                print(f"   estado al fallar: openOrders={len(oo)} {[(o.get('side'), o.get('type'), o.get('positionSide'), o.get('origQty')) for o in oo]} "
+                      f"algo={len(al)} {[(a.get('side'), a.get('orderType'), a.get('positionSide'), a.get('quantity')) for a in al]}")
+            except Exception:  # noqa: BLE001
+                pass
+            raise
     p.update({"qty": amt, "entry": entry, "stop": stop, "target": target,
               "partial": False, "opened_ts": int(opened_ts or time.time() * 1000)})
 
