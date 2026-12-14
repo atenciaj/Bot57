@@ -38,6 +38,14 @@ def check_true(name, got):
     check(name, bool(got), True)
 
 
+def _fin():
+    print()
+    if fails:
+        print("FALLOS:", ", ".join(fails))
+        sys.exit(1)
+    print("todo OK")
+
+
 # ---------------------------------------------------------------- niveles
 # Sin mapa disponible (snapshot falla) el respaldo es min_stop_pct y min_rr.
 with patch.object(bot57, "snapshot", side_effect=RuntimeError("sin red")):
@@ -104,7 +112,14 @@ with patch.object(testnet57, "MANUAL_CMD", cmd_path), \
     check("válido: comando consumido", cmd_path.exists(), False)
 
 # ---------------------------------------------------------------- DESK
-import serve  # noqa: E402
+# El panel vive fuera de este repo (BOT_DESK_57/DESK). En un clon limpio de BOT57
+# sus pruebas se omiten en vez de romper la suite.
+sys.path.insert(0, str(ROOT.parent.parent / "BOT_DESK_57" / "DESK"))
+try:
+    import serve  # noqa: E402
+except ImportError:
+    print("OMITIDO: no encuentro DESK/serve.py; se saltan las pruebas del DESK")
+    _fin()
 
 serve.BOT57 = tmp
 serve.MANUAL_CMD = tmp / "manual_order.json"
@@ -156,8 +171,4 @@ with patch.object(serve, "bot57_pid", return_value=0), proc:
                          "confirm": "CONFIRMAR"}, ORIGIN, "127.0.0.1")
     check("DESK exige el bot vivo", "parado" in str(r.get("error")), True)
 
-print()
-if fails:
-    print("FALLOS:", ", ".join(fails))
-    sys.exit(1)
-print("todo OK")
+_fin()
