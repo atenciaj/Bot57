@@ -1,0 +1,7 @@
+[
+ {"id": "base_c025", "over": {"max_cost_r": 0.25}, "flags": {"use_partial": false}},
+ {"id": "rr3", "over": {"max_cost_r": 0.25, "min_rr": 3.0}, "flags": {"use_partial": false}},
+ {"id": "rr25", "over": {"max_cost_r": 0.25, "min_rr": 2.5}, "flags": {"use_partial": false}},
+ {"id": "rr3_c020", "over": {"max_cost_r": 0.20, "min_rr": 3.0}, "flags": {"use_partial": false}},
+ {"id": "rr3_tmax5", "over": {"max_cost_r": 0.25, "min_rr": 3.0, "target_max_distance_pct": 5.0}, "flags": {"use_partial": false}}
+]

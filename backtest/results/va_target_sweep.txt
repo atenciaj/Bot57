@@ -1,0 +1,81 @@
+##### ventana=24h VA=0.50
+validacion del clon: max|dR| = 0.00e+00  coincidencias exactas: 303/303
+  A  target de cubo de OI (actual)       n= 264 tgt%= 26.1 win%= 37.9 avgR=+0.049 sumR=  +13.06
+  B  target en VAH/VAL (VA70)            n= 264 tgt%= 53.0 win%= 54.9 avgR=-0.099 sumR=  -26.14
+  rr medio: OI 2.61  VA 1.12
+  C  VA filtrado rr>=2                   n=  30 tgt%= 23.3 win%= 36.7 avgR=-0.092 sumR=   -2.76
+  A' target OI, MISMO subconjunto        n=  30 tgt%= 23.3 win%= 33.3 avgR=-0.168 sumR=   -5.05
+  cartera C completa (ceros en los descartados): n=264 avgR=-0.010 sumR=-2.76
+  cartera A completa:                            n=264 avgR=+0.049 sumR=+13.06
+##### ventana=24h VA=0.70
+validacion del clon: max|dR| = 0.00e+00  coincidencias exactas: 303/303
+  A  target de cubo de OI (actual)       n= 292 tgt%= 26.7 win%= 38.0 avgR=+0.064 sumR=  +18.66
+  B  target en VAH/VAL (VA70)            n= 292 tgt%= 50.3 win%= 53.1 avgR=-0.015 sumR=   -4.26
+  rr medio: OI 2.61  VA 1.41
+  C  VA filtrado rr>=2                   n=  70 tgt%= 28.6 win%= 37.1 avgR=+0.078 sumR=   +5.43
+  A' target OI, MISMO subconjunto        n=  70 tgt%= 28.6 win%= 38.6 avgR=+0.068 sumR=   +4.77
+  cartera C completa (ceros en los descartados): n=292 avgR=+0.019 sumR=+5.43
+  cartera A completa:                            n=292 avgR=+0.064 sumR=+18.66
+##### ventana=24h VA=0.85
+validacion del clon: max|dR| = 0.00e+00  coincidencias exactas: 303/303
+  A  target de cubo de OI (actual)       n= 303 tgt%= 26.4 win%= 38.3 avgR=+0.061 sumR=  +18.61
+  B  target en VAH/VAL (VA70)            n= 303 tgt%= 44.9 win%= 49.8 avgR=+0.001 sumR=   +0.29
+  rr medio: OI 2.61  VA 1.72
+  C  VA filtrado rr>=2                   n=  97 tgt%= 26.8 win%= 36.1 avgR=+0.128 sumR=  +12.39
+  A' target OI, MISMO subconjunto        n=  97 tgt%= 26.8 win%= 39.2 avgR=+0.098 sumR=   +9.47
+  cartera C completa (ceros en los descartados): n=303 avgR=+0.041 sumR=+12.39
+  cartera A completa:                            n=303 avgR=+0.061 sumR=+18.61
+##### ventana=72h VA=0.50
+validacion del clon: max|dR| = 0.00e+00  coincidencias exactas: 310/310
+  A  target de cubo de OI (actual)       n= 218 tgt%= 26.6 win%= 39.4 avgR=+0.103 sumR=  +22.36
+  B  target en VAH/VAL (VA70)            n= 218 tgt%= 47.7 win%= 52.8 avgR=+0.033 sumR=   +7.22
+  rr medio: OI 2.63  VA 1.71
+  C  VA filtrado rr>=2                   n=  58 tgt%= 25.9 win%= 39.7 avgR=+0.225 sumR=  +13.03
+  A' target OI, MISMO subconjunto        n=  58 tgt%= 25.9 win%= 39.7 avgR=+0.122 sumR=   +7.05
+  cartera C completa (ceros en los descartados): n=218 avgR=+0.060 sumR=+13.03
+  cartera A completa:                            n=218 avgR=+0.103 sumR=+22.36
+##### ventana=72h VA=0.70
+validacion del clon: max|dR| = 0.00e+00  coincidencias exactas: 310/310
+  A  target de cubo de OI (actual)       n= 249 tgt%= 26.9 win%= 39.0 avgR=+0.093 sumR=  +23.14
+  B  target en VAH/VAL (VA70)            n= 249 tgt%= 38.6 win%= 45.8 avgR=+0.019 sumR=   +4.61
+  rr medio: OI 2.62  VA 2.16
+  C  VA filtrado rr>=2                   n= 102 tgt%= 17.6 win%= 33.3 avgR=+0.088 sumR=   +9.01
+  A' target OI, MISMO subconjunto        n= 102 tgt%= 17.6 win%= 37.3 avgR=+0.024 sumR=   +2.43
+  cartera C completa (ceros en los descartados): n=249 avgR=+0.036 sumR=+9.01
+  cartera A completa:                            n=249 avgR=+0.093 sumR=+23.14
+##### ventana=72h VA=0.85
+validacion del clon: max|dR| = 0.00e+00  coincidencias exactas: 310/310
+  A  target de cubo de OI (actual)       n= 284 tgt%= 25.7 win%= 37.7 avgR=+0.040 sumR=  +11.36
+  B  target en VAH/VAL (VA70)            n= 284 tgt%= 35.9 win%= 44.7 avgR=+0.029 sumR=   +8.22
+  rr medio: OI 2.61  VA 2.51
+  C  VA filtrado rr>=2                   n= 136 tgt%= 19.9 win%= 35.3 avgR=+0.168 sumR=  +22.83
+  A' target OI, MISMO subconjunto        n= 136 tgt%= 19.9 win%= 39.7 avgR=+0.125 sumR=  +17.05
+  cartera C completa (ceros en los descartados): n=284 avgR=+0.080 sumR=+22.83
+  cartera A completa:                            n=284 avgR=+0.040 sumR=+11.36
+##### ventana=168h VA=0.50
+validacion del clon: max|dR| = 0.00e+00  coincidencias exactas: 310/310
+  A  target de cubo de OI (actual)       n= 199 tgt%= 26.1 win%= 41.2 avgR=+0.112 sumR=  +22.19
+  B  target en VAH/VAL (VA70)            n= 199 tgt%= 33.2 win%= 44.2 avgR=+0.009 sumR=   +1.86
+  rr medio: OI 2.62  VA 2.49
+  C  VA filtrado rr>=2                   n=  98 tgt%= 13.3 win%= 34.7 avgR=+0.034 sumR=   +3.36
+  A' target OI, MISMO subconjunto        n=  98 tgt%= 13.3 win%= 41.8 avgR=+0.078 sumR=   +7.69
+  cartera C completa (ceros en los descartados): n=199 avgR=+0.017 sumR=+3.36
+  cartera A completa:                            n=199 avgR=+0.112 sumR=+22.19
+##### ventana=168h VA=0.70
+validacion del clon: max|dR| = 0.00e+00  coincidencias exactas: 310/310
+  A  target de cubo de OI (actual)       n= 239 tgt%= 25.5 win%= 39.7 avgR=+0.082 sumR=  +19.66
+  B  target en VAH/VAL (VA70)            n= 239 tgt%= 32.2 win%= 46.4 avgR=+0.065 sumR=  +15.42
+  rr medio: OI 2.61  VA 2.97
+  C  VA filtrado rr>=2                   n= 140 tgt%= 15.0 win%= 38.6 avgR=+0.163 sumR=  +22.78
+  A' target OI, MISMO subconjunto        n= 140 tgt%= 15.0 win%= 44.3 avgR=+0.227 sumR=  +31.83
+  cartera C completa (ceros en los descartados): n=239 avgR=+0.095 sumR=+22.78
+  cartera A completa:                            n=239 avgR=+0.082 sumR=+19.66
+##### ventana=168h VA=0.85
+validacion del clon: max|dR| = 0.00e+00  coincidencias exactas: 310/310
+  A  target de cubo de OI (actual)       n= 265 tgt%= 26.0 win%= 38.9 avgR=+0.072 sumR=  +19.21
+  B  target en VAH/VAL (VA70)            n= 265 tgt%= 27.9 win%= 43.4 avgR=+0.072 sumR=  +18.96
+  rr medio: OI 2.61  VA 3.47
+  C  VA filtrado rr>=2                   n= 169 tgt%= 14.2 win%= 37.9 avgR=+0.165 sumR=  +27.90
+  A' target OI, MISMO subconjunto        n= 169 tgt%= 14.2 win%= 42.6 avgR=+0.186 sumR=  +31.35
+  cartera C completa (ceros en los descartados): n=265 avgR=+0.105 sumR=+27.90
+  cartera A completa:                            n=265 avgR=+0.072 sumR=+19.21

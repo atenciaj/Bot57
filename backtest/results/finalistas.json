@@ -1,0 +1,11 @@
+[
+ {
+  "id": "base",
+  "over": {
+   "max_cost_r": 0.25
+  },
+  "flags": {
+   "use_partial": false
+  }
+ }
+]

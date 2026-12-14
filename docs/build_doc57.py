@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-BOT = Path(r"C:\Users\joseg\HERMES\BOTS\BOT57")
+BOT = Path(r"C:\Users\joseg\AppData\Local\hermes\profiles\quant\workspace\BOT-PROYECTO\BOT57")
 OUT = BOT / "docs"
 OUT.mkdir(parents=True, exist_ok=True)
 

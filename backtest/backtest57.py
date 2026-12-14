@@ -275,15 +275,20 @@ def bias_1h(d: dict, i: int, n: int = 200, lb: int = 6) -> int:
 FEE_MAKER = 0.0002
 FEE_TAKER = 0.0005
 SLIP_STOP = 0.0005
+# penetración mínima del nivel para dar el fill por bueno (pb). 0 = simple toque,
+# que es optimista: en un libro real la cola puede no llenarse.
+FILL_THROUGH_BP = 0.0
 
 
 # ----------------------------------------------------------------- motor
 def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
         seed: int = 7, use_partial: bool = True, attrib: str = "color",
         min_imb: float = 0.0, weight_imb: bool = False, cooldown_bars: int = 6,
+        daily_limit_r: float = 0.0,
         half_life_h: float = 12.0, verbose: bool = False, ghosts: str = "ignore",
         cascade: str = "off", funding_thr: float = 0.0,
-        funding_mode: str = "paying", mtf="none", mtf_mode: str = "off") -> dict:
+        funding_mode: str = "paying", mtf="none", mtf_mode: str = "off",
+        no_regime: bool = False) -> dict:
     mp = Mapa(d, window=int(c.get("range_lookback", 96)) * 5, half_life_h=half_life_h,
               attrib=attrib, min_imb=min_imb, weight_imb=weight_imb, ghosts=ghosts)
     rnd = random.Random(seed)
@@ -305,6 +310,7 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
             blocked[e:e + win] = True
     fills_by_pool: dict = {}
     cooldown = {"LONG": None, "SHORT": None}
+    daily_r: dict[int, float] = {}
     per_day: dict = {}
     i = 300
     while i < n - 8:
@@ -321,7 +327,7 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
         if (rng_hi - rng_lo) / price * 100 < c["min_range_pct"]:
             i += 1
             continue
-        bias = bias_1h(d, i)
+        bias = 0 if no_regime else bias_1h(d, i)
         if cascade == "veto" and blocked[i]:
             i += 1
             continue
@@ -341,6 +347,8 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
             if cooldown[name] is not None and i - cooldown[name] < cooldown_bars:
                 continue
             if per_day.get(day, 0) >= int(c["max_trades_day"]):
+                continue
+            if daily_limit_r > 0 and daily_r.get(day, 0.0) <= -daily_limit_r:
                 continue
             if control == "random":
                 dist = rnd.uniform(0.30, 0.60) / 100
@@ -423,12 +431,13 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
                        for (nm, m), t0 in fills_by_pool.items() if nm == name):
                     continue
             # ---- buscar fill en las 6 velas siguientes
+            through = entry * (1 - side * FILL_THROUGH_BP / 10_000)
             fill = None
             for k in range(i + 1, min(i + 7, n)):
-                if side == 1 and d["low"][k] <= entry:
+                if side == 1 and d["low"][k] <= through:
                     fill = k
                     break
-                if side == -1 and d["high"][k] >= entry:
+                if side == -1 and d["high"][k] >= through:
                     fill = k
                     break
             if fill is None:
@@ -483,6 +492,7 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
                 reason = "timeout"
             entry_fee = entry * (FEE_MAKER)
             r = (realized - entry_fee) / risk
+            daily_r[day] = daily_r.get(day, 0.0) + r
             mk = {}
             for h in (1, 5, 15, 30, 60):
                 kk = fill + h
@@ -630,11 +640,23 @@ def main() -> int:
     ap.add_argument("--mtf-thr", type=float, default=0.0,
                     help="umbral de |score| para considerar sesgo (0 = el del config, 0.25)")
     ap.add_argument("--show", type=int, default=0)
+    ap.add_argument("--no-regime", action="store_true",
+                    help="A/B: desactiva el filtro de regimen (EMA200 1h) para medir su contribucion")
+    ap.add_argument("--fill-through-bp", type=float, default=0.0,
+                    help="pb de penetracion del nivel exigidos para dar el fill (0 = simple toque, optimista)")
+    ap.add_argument("--daily-loss", action="store_true",
+                    help="aplica el limite de perdida diaria del config (daily_loss_pct / risk_per_trade_pct en R)")
     args = ap.parse_args()
-    global FEE_MAKER, FEE_TAKER, SLIP_STOP
+    global FEE_MAKER, FEE_TAKER, SLIP_STOP, FILL_THROUGH_BP
+    FILL_THROUGH_BP = max(0.0, args.fill_through_bp)
     if args.no_costs:
         FEE_MAKER = FEE_TAKER = SLIP_STOP = 0.0
     c = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    daily_limit_r = 0.0
+    if args.daily_loss:
+        # el limite vive en % de equity; en R es (perdida diaria % / riesgo por operacion %)
+        daily_limit_r = (float(c.get("daily_loss_pct", 2.0))
+                         / float(c.get("risk_per_trade_pct", 0.5)))
     if args.cascade_drop > 0:
         c["cascade_oi_drop_pct"] = args.cascade_drop
     c.setdefault("stop_buffer_pct", 0.08)
@@ -666,9 +688,10 @@ def main() -> int:
               use_partial=not args.no_partial, attrib=args.attrib,
               min_imb=args.min_imb, weight_imb=args.weight_imb, ghosts=args.ghosts,
               cascade=args.cascade, funding_thr=args.funding_thr,
-              funding_mode=args.funding_mode,
+              funding_mode=args.funding_mode, daily_limit_r=daily_limit_r,
               mtf=(MTF(d, c) if args.mtf != "off" else "none"),
-              mtf_mode=("enforce" if args.mtf == "enforce" else "shadow"))
+              mtf_mode=("enforce" if args.mtf == "enforce" else "shadow"),
+              no_regime=args.no_regime)
     if args.mtf != "off":
         thr = args.mtf_thr if args.mtf_thr > 0 else float((c.get("mtf") or {}).get("bias_threshold", 0.25))
         buckets: dict[str, list[dict]] = {"a favor": [], "contra": [], "lateral": []}
@@ -704,7 +727,12 @@ def main() -> int:
     print("markout (pb a favor tras el fill): " +
           json.dumps(markouts(res["trades"]), ensure_ascii=False))
     if args.json:
-        out = ROOT / "results" / f"bt_{args.months[0]}_{args.months[-1]}_{args.control}.json"
+        tag = args.control + ("_noregime" if args.no_regime else "")
+        if FILL_THROUGH_BP > 0:
+            tag += f"_thru{int(FILL_THROUGH_BP)}"
+        if daily_limit_r > 0:
+            tag += "_dl"
+        out = ROOT / "results" / f"bt_{args.months[0]}_{args.months[-1]}_{tag}.json"
         out.parent.mkdir(exist_ok=True)
         out.write_text(json.dumps({"stats": st, "trades": res["trades"]}, ensure_ascii=False), encoding="utf-8")
         print("guardado:", out)

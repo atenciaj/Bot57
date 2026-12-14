@@ -1,6 +1,6 @@
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
-pidFile = "C:\Users\joseg\HERMES\BOTS\BOT57\state\testnet57.pid"
+pidFile = "C:\Users\joseg\AppData\Local\hermes\profiles\quant\workspace\BOT-PROYECTO\BOT57\state\testnet57.pid"
 If fso.FileExists(pidFile) Then
   Dim f, pid
   Set f = fso.OpenTextFile(pidFile, 1)

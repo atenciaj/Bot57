@@ -56,7 +56,10 @@ def load() -> dict:
     st.setdefault("equity", float(cfg()["equity"]))
     st.setdefault("day", time.strftime("%Y-%m-%d", time.gmtime()))
     st.setdefault("realized_today", 0.0)
+    st.setdefault("realized_week", 0.0)
+    st.setdefault("week", time.strftime("%G-W%V", time.gmtime()))
     st.setdefault("trades_today", 0)
+    st.setdefault("r_history", [])
     st.setdefault("positions", {})
     st.setdefault("trades", [])
     st.setdefault("cooldowns", {})
@@ -83,6 +86,10 @@ def _roll_day(st: dict) -> None:
         st["day"] = d
         st["realized_today"] = 0.0
         st["trades_today"] = 0
+    w = time.strftime("%G-W%V", time.gmtime())
+    if st.get("week") != w:
+        st["week"] = w
+        st["realized_week"] = 0.0
 
 
 def _pct(a: float, b: float) -> float:
@@ -604,13 +611,17 @@ def limit_setup(side: int, snap: dict, ks: list[list], c: dict, rng: dict | None
         target, tz, rr = _target(side, snap, entry, risk, c)
         if target is None or rr < float(c["min_rr"]):
             continue
-        risk_usd = min(float(c["equity"]) * float(c["risk_per_trade_pct"]) / 100,
-                       float(c["max_notional_per_side"]) * risk / entry)
-        qty = risk_usd / risk
-        notional = qty * entry
-        if notional > float(c["max_notional_per_side"]):
-            notional = float(c["max_notional_per_side"])
-            qty = notional / entry
+        # El coste de salir por stop (comisiones + deslizamiento) se paga del
+        # mismo riesgo: si el tamaño se calcula solo con la distancia, 1R en el
+        # ledger son 1,23R reales (medido: -1,23R medio en 469 stops). Con el
+        # buffer, el stop cuesta 1,00R y el riesgo declarado es el real.
+        slip_buf = float(c.get("slip_buffer_pct", 0.0)) / 100
+        risk_eff = risk + entry * slip_buf
+        risk_usd = float(c["equity"]) * float(c["risk_per_trade_pct"]) / 100
+        qty = min(risk_usd / risk_eff, float(c["max_notional_per_side"]) / entry)
+        notional = round(qty * entry, 2)
+        if notional <= 0:
+            continue
         cost_r = _cost_r(notional, risk_usd, c)
         if cost_r > float(c.get("max_cost_r", 1.0)):
             continue
@@ -619,6 +630,7 @@ def limit_setup(side: int, snap: dict, ks: list[list], c: dict, rng: dict | None
             "order_type": "limit", "bar_ts": int(bar[0]), "entry": round(entry, 2),
             "stop": round(stop, 2), "target": round(target, 2),
             "risk": round(risk, 2), "risk_usd": round(risk_usd, 2),
+            "risk_eff": round(risk_eff, 2), "slip_buffer_pct": slip_buf * 100,
             "qty": round(qty, 4), "notional": round(notional, 2),
             "rr": round(rr, 2), "cost_r": cost_r, "level": round(level, 2),
             "distance_pct": round(dist * 100, 3),
@@ -798,7 +810,12 @@ def _close(st: dict, side_name: str, raw_exit: float, reason: str, c: dict) -> N
     pnl -= _fee(qty, float(p["entry"]), c) + _fee(qty, px, c)
     st["equity"] = float(st["equity"]) + pnl
     st["realized_today"] = float(st["realized_today"]) + pnl
+    st["realized_week"] = float(st.get("realized_week") or 0.0) + pnl
     st["trades_today"] = int(st["trades_today"]) + 1
+    risk_base = float(p.get("risk_usd") or 0.0)
+    if risk_base > 0:
+        st.setdefault("r_history", []).append(round(pnl / risk_base, 4))
+        st["r_history"] = st["r_history"][-200:]
     trade = {**p, "exit": round(px, 2), "pnl": round(pnl, 2),
              "reason": reason, "exit_ts": int(time.time() * 1000)}
     st["trades"].append(trade)
@@ -854,6 +871,16 @@ def can_open(st: dict, sig: dict, c: dict) -> tuple[bool, str]:
     loss_limit = float(c["equity"]) * float(c["daily_loss_pct"]) / 100
     if float(st["realized_today"]) <= -loss_limit:
         return False, "daily_loss"
+    # Cortacircuitos de racha: -15R sobre las últimas 30 (= -2,3σ con σ=1,18R).
+    # A -8R (-1,24σ) se disparaba por azar 18 veces en 12 meses.
+    b_n = int(c.get("rolling_breaker_n", 30))
+    b_thr = float(c.get("rolling_breaker_r", -15.0))
+    hist = (st.get("r_history") or [])[-b_n:]
+    if b_n > 0 and len(hist) >= b_n and sum(hist) <= b_thr:
+        return False, "rolling_breaker"
+    wlimit = float(c["equity"]) * float(c.get("weekly_loss_pct", 0.0)) / 100
+    if wlimit > 0 and float(st.get("realized_week") or 0.0) <= -wlimit:
+        return False, "weekly_loss"
     used = sum(float(p["risk_usd"]) for p in st["positions"].values())
     cap = float(c["equity"]) * float(c["max_combined_risk_pct"]) / 100
     if used + float(sig["risk_usd"]) > cap + 1e-9:

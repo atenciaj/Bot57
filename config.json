@@ -1,6 +1,8 @@
 {
   "symbol": "BTCUSDT",
   "interval": "5m",
+  "rules_version": "2026-12-14.1",
+  "freeze_date": "2026-12-12",
   "equity": 500.0,
   "risk_per_trade_pct": 0.5,
   "max_combined_risk_pct": 1.0,
@@ -11,14 +13,18 @@
   "min_stop_pct": 0.5,
   "max_stop_pct": 1.2,
   "min_rr": 2.0,
-  "max_cost_r": 0.35,
+  "max_cost_r": 0.25,
   "stop_working_type": "MARK_PRICE",
   "tp_mode": "limit",
   "tp_working_type": "CONTRACT_PRICE",
   "price_protect": true,
   "partial_at_r": 1.0,
-  "partial_pct": 50.0,
+  "partial_pct": 0.0,
   "daily_loss_pct": 2.0,
+  "weekly_loss_pct": 5.0,
+  "rolling_breaker_r": -15.0,
+  "rolling_breaker_n": 30,
+  "slip_buffer_pct": 0.12,
   "max_trades_day": 4,
   "cooldown_minutes": 30,
   "pool_dedup_pct": 0.25,
@@ -62,6 +68,11 @@
     "rules": {"ema_fast": 20, "ema_slow": 50, "ema_trend": 200, "adx_n": 14,
               "adx_trend": 25.0, "adx_flat": 20.0, "slope_lookback": 10,
               "min_slope_pct": 0.05}
+  },
+  "alerts": {
+    "enabled": false,
+    "webhook": "",
+    "min_interval_s": 300
   },
   "loop_seconds": 15
 }

@@ -16,6 +16,8 @@ operar: cambiar el modo afectaría a toda la cuenta, incluida BOT56.
 from __future__ import annotations
 
 import argparse
+import csv
+import datetime as dt
 import hashlib
 import hmac
 import json
@@ -41,11 +43,23 @@ def base() -> str:
 STATE = ROOT / "state" / "live.json"
 PIDFILE = ROOT / "state" / "testnet57.pid"
 HEARTBEAT = ROOT / "state" / "heartbeat57.json"
+LEDGER = ROOT / "state" / "ledger57.csv"
+ALERT_STATE = ROOT / "state" / "alerts57.json"
+MANUAL_CMD = ROOT / "state" / "manual_order.json"
+MANUAL_RESULT = ROOT / "state" / "manual_result.json"
+MANUAL_TTL_S = 120
+
+LEDGER_COLS = [
+    "ts_open", "ts_close", "side", "entry", "exit", "qty", "pnl", "reason",
+    "r_mult", "risk_usd", "stop", "target", "rr", "cost_r", "level",
+    "zone_from", "zone_to", "zone_score", "zone_buckets", "zone_tiers",
+    "mtf_score", "mtf_state", "regime_bias", "distance_pct", "order_id", "source",
+]
 
 
 def load_env() -> None:
-    # Prioridad: variables del proceso; después BOT57/.env; después BOT/.env.
-    for env in (ROOT / ".env", ROOT.parent.parent / "BOT" / ".env"):
+    # Prioridad: variables del proceso; después BOT57/.env; después el .env compartido de BOT55.
+    for env in (ROOT / ".env", ROOT.parent / "BOT55" / ".env", ROOT.parent.parent / "BOT" / ".env"):
         if not env.exists():
             continue
         for line in env.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -305,6 +319,108 @@ def heartbeat(loop: bool = True, extra: dict | None = None) -> None:
         pass
 
 
+def alert(msg: str, level: str = "info") -> None:
+    """Aviso al móvil sin credenciales en el repo: webhook en config.json.
+
+    Desactivado por defecto (`alerts.enabled=false`). Si JAGA pone la URL, se
+    manda un POST JSON {"text": ...} — sirve para Telegram (sendMessage),
+    Slack/Discord (content) o cualquier endpoint que reciba texto.
+    """
+    print(f"ALERTA[{level}] {msg}")
+    a = (bot57.cfg().get("alerts") or {})
+    url = str(a.get("webhook") or "").strip()
+    if not a.get("enabled") or not url:
+        return
+    # Un aviso cada min_interval_s por tipo: no inundar si el bucle reintenta.
+    now = time.time()
+    try:
+        hist = json.loads(ALERT_STATE.read_text(encoding="utf-8"))
+    except Exception:
+        hist = {}
+    if now - float(hist.get(level) or 0) < float(a.get("min_interval_s", 300)):
+        return
+    hist[level] = now
+    try:
+        ALERT_STATE.write_text(json.dumps(hist), encoding="utf-8")
+    except Exception:
+        pass
+    try:
+        body = json.dumps({"text": f"BOT57 [{level}] {msg}"}).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception as exc:
+        print("alerta no enviada:", str(exc)[:120])
+
+
+def append_ledger(row: dict) -> None:
+    """Una fila por operación con todo lo necesario para estratificar después.
+
+    `state/operaciones.csv` se construyó a mano y no lo escribe ningún script:
+    no es auditable. Este ledger sí nace del propio bot, en el punto exacto en
+    que el exchange confirma el cierre, y guarda score/tier/zona/mtf — los
+    campos que faltaban para poder atribuir el resultado (doc v2 · M4/E3).
+    """
+    try:
+        LEDGER.parent.mkdir(parents=True, exist_ok=True)
+        new = not LEDGER.exists() or LEDGER.stat().st_size == 0
+        with open(LEDGER, "a", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=LEDGER_COLS, extrasaction="ignore")
+            if new:
+                w.writeheader()
+            w.writerow({k: row.get(k) for k in LEDGER_COLS})
+    except Exception as exc:
+        print("ledger aviso:", str(exc)[:120])
+
+
+def _state_view(st: dict, c: dict) -> dict:
+    """Adapta el estado live a la forma que espera bot57.can_open().
+
+    En live no hay contadores: todo se deriva de `st['trades']`, que es lo
+    único que sobrevive a un reinicio. Así el tope diario, el cooldown, la
+    pérdida diaria y los cortacircuitos cuentan lo mismo que el paper.
+    """
+    now_ms = int(time.time() * 1000)
+    day_start = now_ms - (now_ms % 86_400_000)
+    now = dt.datetime.now(dt.timezone.utc)
+    week_start = int((now - dt.timedelta(days=now.weekday()))
+                     .replace(hour=0, minute=0, second=0, microsecond=0)
+                     .timestamp() * 1000)
+    trades = list(st.get("trades") or [])
+
+    def ts_of(t: dict) -> int:
+        return int(t.get("exit_ts") or t.get("ts") or 0)
+
+    today = [t for t in trades if ts_of(t) >= day_start]
+    week = [t for t in trades if ts_of(t) >= week_start]
+    cd = {}
+    for nm, sd in (("LONG", 1), ("SHORT", -1)):
+        stamps = [ts_of(t) for t in trades if int(t.get("side") or 0) == sd]
+        if stamps:
+            cd[nm] = max(stamps) + int(c.get("cooldown_minutes", 30)) * 60_000
+    rh = []
+    for t in trades[-int(c.get("rolling_breaker_n", 30)) * 2:]:
+        base = float(t.get("risk_usd") or 0)
+        if base > 0:
+            rh.append(float(t.get("pnl") or 0) / base)
+    return {
+        **st,
+        "cooldowns": cd,
+        "trades_today": len(today),
+        "realized_today": sum(float(t.get("pnl") or 0) for t in today),
+        "realized_week": sum(float(t.get("pnl") or 0) for t in week),
+        "week": now.strftime("%G-W%V"),
+        "day": now.strftime("%Y-%m-%d"),
+        "r_history": rh,
+    }
+
+
+def can_open_live(st: dict, sig: dict, c: dict) -> tuple[bool, str]:
+    ok, why = bot57.can_open(_state_view(st, c), sig, c)
+    if not ok and why in ("rolling_breaker", "weekly_loss", "daily_loss"):
+        alert(f"entrada bloqueada por {why}: {sig.get('side_name')}", level=why)
+    return ok, why
+
+
 def load_state() -> dict:
     try:
         st = json.loads(STATE.read_text(encoding="utf-8"))
@@ -403,9 +519,35 @@ def _record(st: dict, side_name: str, p: dict, exit_px: float, qty: float, reaso
         "ts": int(time.time() * 1000), "exit_ts": int(time.time() * 1000),
         "symbol": p.get("symbol", "BTCUSDT"), "side": side, "entry": entry,
         "exit": round(exit_px, 4), "qty": qty, "pnl": round(pnl, 4), "reason": reason,
-        "order_id": oid or None,
+        "order_id": oid or None, "risk_usd": float(p.get("risk_usd") or 0),
     })
     st["trades"] = st["trades"][-200:]
+    append_ledger(_ledger_row(p, side_name, entry, exit_px, qty, pnl, reason, oid, "bot"))
+    alert(f"cierre {side_name} por {reason}: {pnl:+.2f} USDT", level="cierre")
+
+
+def _ledger_row(p: dict, side_name: str, entry: float, exit_px: float, qty: float,
+                pnl: float, reason: str, oid, source: str) -> dict:
+    z = p.get("zone") or {}
+    mtf = p.get("mtf") or {}
+    rg = p.get("regime") or {}
+    risk_base = float(p.get("risk_usd") or 0)
+    zb = z.get("buckets")
+    return {
+        "ts_open": int(p.get("opened_ts") or p.get("created_ts") or 0),
+        "ts_close": int(time.time() * 1000), "side": side_name,
+        "entry": entry, "exit": round(float(exit_px or 0), 4), "qty": qty,
+        "pnl": round(float(pnl or 0), 4), "reason": reason,
+        "r_mult": round(float(pnl) / risk_base, 4) if risk_base else "",
+        "risk_usd": risk_base or "", "stop": p.get("stop"), "target": p.get("target"),
+        "rr": p.get("rr"), "cost_r": p.get("cost_r"), "level": p.get("level"),
+        "zone_from": z.get("from"), "zone_to": z.get("to"), "zone_score": z.get("score"),
+        "zone_buckets": (len(zb) if isinstance(zb, (list, tuple)) else int(zb or 0)),
+        "zone_tiers": z.get("tiers"),
+        "mtf_score": mtf.get("score"), "mtf_state": mtf.get("state"),
+        "regime_bias": rg.get("bias"), "distance_pct": p.get("distance_pct"),
+        "order_id": oid, "source": source,
+    }
 
 
 def _record_external(st: dict, side_name: str, p: dict) -> None:
@@ -441,9 +583,13 @@ def _record_external(st: dict, side_name: str, p: dict) -> None:
         "symbol": p.get("symbol", "BTCUSDT"), "side": side, "entry": entry,
         "exit": round(exit_px, 4), "qty": round(qty, 8), "pnl": round(pnl, 4),
         "reason": reason, "order_id": rows[-1].get("orderId"),
+        "risk_usd": float(p.get("risk_usd") or 0),
     })
     st["trades"] = st["trades"][-200:]
+    append_ledger(_ledger_row(p, side_name, entry, exit_px, qty, pnl, reason,
+                              rows[-1].get("orderId"), "exchange"))
     print(f"CIERRE EXCHANGE {side_name} {entry} -> {exit_px:.2f} pnl={pnl:+.4f}")
+    alert(f"cierre {side_name} por {reason}: {pnl:+.2f} USDT", level="cierre")
 
 
 def prepare(symbol: str, c: dict) -> None:
@@ -474,6 +620,10 @@ def _protect(name: str, p: dict, pos: dict, f: dict, opened_ts: int | None = Non
     entry = float(pos.get("entryPrice") or p.get("entry"))
     amt = abs(float(pos["positionAmt"]))
     stop, target = _levels(p, entry)
+    # Los niveles recalculados se escriben ANTES de colocar: `tp_place` lee
+    # `p["target"]`, y con un target viejo el objetivo se colocaba invertido
+    # (un LONG con TP por debajo del precio se cierra en el acto).
+    p.update({"stop": stop, "target": target})
     # Idempotente: si ya hay stop/TP vivos no se duplican. Un segundo cierre del
     # mismo lado se rechaza con -2022 "ReduceOnly Order is rejected".
     if not (p.get("stop_id") and algo_exists(p["stop_id"])):
@@ -514,6 +664,14 @@ def open_signal(sig: dict, c: dict) -> dict:
     fills = st.setdefault("pool_fills", [])
     if bot57.pool_seen(fills, side_name, sig.get("zone") or {}, c):
         return {"status": "skip", "detail": "pool ya operado"}
+    # El tope diario, el cooldown, la pérdida diaria y los cortacircuitos se
+    # aplicaban en paper y NO en live: por eso el 07-dic hubo 37 operaciones
+    # con max_trades_day=4. Ahora manda el mismo can_open() sobre una vista
+    # derivada de los trades cerrados.
+    ok, why = can_open_live(st, sig, c)
+    if not ok:
+        print(f"SKIP {side_name} {why}")
+        return {"status": "skip", "detail": why}
     prepare(symbol, c)
     f = filters(symbol)
     qty = fq(float(sig["qty"]), f)
@@ -534,6 +692,8 @@ def open_signal(sig: dict, c: dict) -> dict:
         "zone": sig.get("zone"), "target_zone": sig.get("target_zone"),
         "distance_pct": sig.get("distance_pct"),
         "rr": sig.get("rr"), "cost_r": sig.get("cost_r"),
+        "level": sig.get("level"), "risk_eff": sig.get("risk_eff"),
+        "mtf": sig.get("mtf"), "regime": sig.get("regime"),
     }
     save_state(st)
     print(f"LIMIT {side_name} {entry} qty={qty} id={o.get('orderId')} status={o.get('status')}")
@@ -558,6 +718,7 @@ def _promote(st: dict, name: str, o: dict | None = None) -> bool:
         _protect(name, p, pos, f, fill_ts)
     except Exception as exc:
         print("fill sin stop/tp, cerrando:", exc)
+        alert(f"FILL SIN STOP en {name}: cierro a mercado ({str(exc)[:80]})", level="incidente")
         _drop_protection(p)
         try:
             _close(p["symbol"], name, abs(float(pos["positionAmt"])), f)
@@ -575,6 +736,7 @@ def _promote(st: dict, name: str, o: dict | None = None) -> bool:
     except Exception as exc:   # nunca romper la protección por un contador
         print("pool_fills aviso:", exc)
     print(f"FILL {name} entry={p['entry']} stop={p['stop']} target={p['target']} ts={p.get('opened_ts')}")
+    alert(f"fill {name} {p['entry']} qty={p['qty']} stop={p['stop']} tp={p['target']}", level="fill")
     return True
 
 
@@ -795,6 +957,208 @@ def manage() -> None:
         save_state(st)
 
 
+def _manual_levels(side_name: str, entry: float, c: dict) -> tuple[float, float, str]:
+    """Stop y objetivo de una entrada manual, con la misma lógica que el bot.
+
+    Si el mapa 100x tiene una zona vigente para ese lado, se copian sus
+    distancias relativas al precio de fill. Si no la hay, stop = `min_stop_pct`
+    y objetivo a `min_rr` sobre ese stop. Nunca se abre nada sin stop: un
+    stop de respaldo es lo que separa una posición de un incidente.
+    """
+    side_num = 1 if side_name == "LONG" else -1
+
+    def coherent(entry: float, stop: float, target: float) -> bool:
+        """Un LONG necesita stop<entry<target; un SHORT, target<entry<stop."""
+        if side_num == 1:
+            return stop < entry < target
+        return target < entry < stop
+
+    try:
+        snap, ks = bot57.snapshot(c)
+        for s in bot57.setups(snap, ks, c):
+            # `setups()` devuelve `side` como entero (±1) y sin `side_num`:
+            # sin normalizarlo, `_levels` interpretaría todo como SHORT.
+            if str(s.get("side_name") or "").upper() != side_name:
+                continue
+            s = dict(s)
+            s["side_num"] = side_num
+            stop, target = _levels(s, entry)
+            stop_pct = abs(stop - entry) / entry * 100
+            if stop_pct <= float(c.get("max_stop_pct", 1.2)) and coherent(entry, stop, target):
+                return stop, target, "pool"
+    except Exception as exc:  # nunca bloquear la orden por un fallo del mapa
+        print("manual levels aviso:", str(exc)[:140])
+    stop_pct = min(max(float(c.get("min_stop_pct", 0.5)), 0.1),
+                   float(c.get("max_stop_pct", 1.2)))
+    stop = entry * (1 - side_num * stop_pct / 100)
+    target = entry * (1 + side_num * stop_pct / 100 * float(c.get("min_rr", 2.0)))
+    return stop, target, "pct"
+
+
+def _manual_result(res: dict) -> None:
+    try:
+        MANUAL_RESULT.write_text(json.dumps(res, ensure_ascii=False, indent=1),
+                                 encoding="utf-8")
+    except Exception as exc:
+        print("manual result aviso:", str(exc)[:120])
+
+
+def _run_manual(cmd: dict, c: dict) -> dict:
+    """Ejecuta un comando manual ya validado y devuelve el resultado."""
+    kind = str(cmd.get("kind") or "open").lower()
+    side_name = str(cmd.get("side") or "").upper()
+    if side_name not in ("LONG", "SHORT"):
+        raise RuntimeError(f"lado inválido: {side_name!r}")
+    if not mode():
+        raise RuntimeError("la cuenta no está en hedge mode (dualSidePosition)")
+    symbol = c["symbol"]
+    f = filters(symbol)
+
+    if kind == "close":
+        pos = position(side_name, symbol)
+        if not pos or abs(float(pos.get("positionAmt") or 0)) < 1e-12:
+            raise RuntimeError(f"no hay posición {side_name} abierta en {symbol}")
+        amt = abs(float(pos["positionAmt"]))
+        px = float(pos.get("entryPrice") or 0) or mark(symbol)
+        st = load_state()
+        p = (st.get("positions") or {}).get(side_name) or {
+            "symbol": symbol, "side": side_name, "entry": px, "qty": amt,
+            "stop": None, "target": None, "risk_usd": 0,
+            "opened_ts": int(time.time() * 1000)}
+        if p.get("stop_id") or p.get("tp_id") or p.get("tp_order_id"):
+            _drop_protection(p)          # que no quede un stop vivo sin posición
+        tp_cancel(p)
+        o = _close(symbol, side_name, amt, f)
+        _record(st, side_name, p, px, amt, "manual", o)
+        st.get("positions", {}).pop(side_name, None)
+        save_state(st)
+        filled = float(o.get("avgPrice") or 0) or px
+        return {"ok": True, "kind": "close", "side": side_name, "qty": amt,
+                "entry": filled, "order_id": o.get("orderId"),
+                "detail": f"{side_name} cerrado a mercado: {amt} @ {filled:.1f}"}
+
+    # --- apertura a mercado ---
+    if position(side_name, symbol):
+        raise RuntimeError(f"ya hay una posición {side_name} abierta en {symbol}")
+    notional = float(cmd.get("notional") or 0)
+    if notional <= 0:
+        raise RuntimeError("falta el tamaño en USDT")
+    px_ref = mark(symbol)
+    qty = fq(notional / px_ref, f)
+    if float(qty) <= 0:
+        raise RuntimeError("cantidad por debajo del stepSize del par")
+    # El truncado al stepSize puede dejar el notional real justo por debajo del
+    # mínimo del par (50 USDT pedidos → 0.001 BTC = 47.6): se sube un step.
+    if float(qty) * px_ref < float(f["min_notional"]):
+        qty = fq(float(qty) + float(f["step"]), f)
+        if float(qty) * px_ref > float(c.get("max_notional_per_side", 500)) * 1.05:
+            raise RuntimeError(f"notional por debajo del mínimo ({f['min_notional']} USDT)")
+    if float(qty) * px_ref < float(f["min_notional"]):
+        raise RuntimeError(f"notional por debajo del mínimo ({f['min_notional']} USDT)")
+    st = load_state()
+    # Un límite pendiente del mismo lado se cancelaría a sí mismo con la
+    # entrada manual: se retira primero para no acabar con dos exposiciones.
+    if side_name in (st.get("pending") or {}):
+        _cancel_pending(st, side_name, "orden manual en el mismo lado")
+        save_state(st)
+    prepare(symbol, c)
+    o = place({"symbol": symbol, "side": "BUY" if side_name == "LONG" else "SELL",
+               "positionSide": side_name, "type": "MARKET",
+               "quantity": qty, "newOrderRespType": "RESULT"})
+    filled = float(o.get("executedQty") or 0) or float(qty)
+    entry = float(o.get("avgPrice") or 0) or mark(symbol)
+    stop, target, how = _manual_levels(side_name, entry, c)
+    risk = abs(entry - stop) * filled
+    st = load_state()
+    p = {
+        "symbol": symbol, "side": side_name, "side_num": 1 if side_name == "LONG" else -1,
+        "qty": filled, "entry": entry, "stop": stop, "target": target,
+        "risk_usd": round(risk, 4), "order_id": o.get("orderId"),
+        "created_ts": int(time.time() * 1000),
+        "opened_ts": int(o.get("updateTime") or time.time() * 1000),
+        "status": "manual", "source": "manual",
+        "zone": None, "target_zone": None, "level": entry,
+        "rr": round(abs(target - entry) / max(abs(entry - stop), 1e-9), 2),
+        "cost_r": None, "distance_pct": 0.0,
+        "mtf": (st.get("mtf") or None), "regime": None, "partial": False,
+    }
+    st.setdefault("positions", {})[side_name] = p
+    save_state(st)
+    pos = position(side_name, symbol)
+    if not pos:
+        st = load_state()
+        st.get("positions", {}).pop(side_name, None)
+        save_state(st)
+        raise RuntimeError("el exchange no reporta la posición tras el fill")
+    try:
+        _protect(side_name, p, pos, f)
+        # Cinturón de seguridad: si los niveles quedasen invertidos (stop del
+        # lado equivocado) la posición se cerraría sola en el exchange. Se
+        # comprueba antes de dar la entrada por buena.
+        lng = side_name == "LONG"
+        if not ((p["stop"] < entry < p["target"]) if lng
+                else (p["target"] < entry < p["stop"])):
+            raise RuntimeError(f"niveles incoherentes: stop {p['stop']} · "
+                               f"entrada {entry} · tp {p['target']}")
+    except Exception as exc:
+        print("manual sin protección, cerrando:", str(exc)[:160])
+        _drop_protection(p)
+        try:
+            _close(symbol, side_name, abs(float(pos["positionAmt"])), f)
+        except Exception:
+            pass
+        st = load_state()
+        st.get("positions", {}).pop(side_name, None)
+        save_state(st)
+        raise RuntimeError(f"entrada sin stop: cerrada a mercado ({str(exc)[:120]})")
+    st = load_state()
+    st.setdefault("positions", {})[side_name] = p
+    save_state(st)
+    print(f"MANUAL {side_name} {filled} @ {entry:.1f} stop={stop:.1f} tp={target:.1f} ({how})")
+    return {"ok": True, "kind": "open", "side": side_name, "qty": filled,
+            "entry": round(entry, 2), "stop": round(stop, 2), "target": round(target, 2),
+            "risk_usd": round(risk, 2), "levels": how, "order_id": o.get("orderId"),
+            "detail": f"{side_name} {filled} @ {entry:.1f} · stop {stop:.1f} · tp {target:.1f}"}
+
+
+def process_manual(c: dict) -> None:
+    """Lee el comando que dejó BOT DESK y lo ejecuta dentro de este proceso.
+
+    La orden se manda desde el DESK pero la ejecuta el bucle: así la posición
+    nace en `state/live.json` con stop y TP ya colocados en el exchange y
+    `manage()` la sigue (parcial, cierre, ledger) como cualquier otra. Un
+    comando con más de `MANUAL_TTL_S` se descarta: un botón pulsado con el
+    bucle parado no debe disparar una orden minutos después.
+    """
+    if not MANUAL_CMD.exists():
+        return
+    try:
+        cmd = json.loads(MANUAL_CMD.read_text(encoding="utf-8"))
+    except Exception as exc:
+        cmd = {}
+        print("manual cmd ilegible:", str(exc)[:120])
+    try:
+        MANUAL_CMD.unlink()
+    except OSError:
+        pass
+    res = {"id": str(cmd.get("id") or ""), "ts": int(time.time() * 1000),
+           "kind": cmd.get("kind"), "side": cmd.get("side"),
+           "notional": cmd.get("notional")}
+    age = time.time() - float(cmd.get("ts") or 0) / 1000.0
+    try:
+        if not cmd or not res["id"]:
+            raise RuntimeError("comando vacío")
+        if age > MANUAL_TTL_S:
+            raise RuntimeError(f"comando caducado ({age:.0f} s): se relanza desde el DESK")
+        res.update(_run_manual(cmd, c))
+    except Exception as exc:
+        res.update({"ok": False, "detail": str(exc)[:240]})
+        print("MANUAL ERROR:", res["detail"])
+    _manual_result(res)
+    alert(f"orden manual {res.get('side')}: {res.get('detail')}",
+          level="fill" if res.get("ok") else "incidente")
+
+
 def reset_entries() -> int:
     """Cancela límites, cierra posiciones y deja el estado de entradas limpio."""
     st = load_state()
@@ -851,6 +1215,9 @@ def main() -> int:
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--loop", type=int, default=0)
     ap.add_argument("--reset-entries", action="store_true")
+    ap.add_argument("--manual-open", choices=["LONG", "SHORT"])
+    ap.add_argument("--manual-close", choices=["LONG", "SHORT"])
+    ap.add_argument("--manual-notional", type=float, default=100.0)
     args = ap.parse_args()
     if args.check:
         return check()
@@ -859,6 +1226,23 @@ def main() -> int:
     if args.reset_entries:
         return reset_entries()
     c = bot57.cfg()
+    if args.manual_open or args.manual_close:
+        # Prueba desde consola del mismo camino que usa el botón del DESK.
+        # Con el bucle vivo se usa el DESK (cola): dos escritores de live.json
+        # a la vez se pisan.
+        if not mode():
+            print("La cuenta NO está en hedge mode. No se envían órdenes.")
+            return 2
+        cmd = {"id": f"cli-{int(time.time() * 1000)}", "ts": int(time.time() * 1000),
+               "kind": "open" if args.manual_open else "close",
+               "side": args.manual_open or args.manual_close,
+               "notional": args.manual_notional}
+        try:
+            print(json.dumps(_run_manual(cmd, c), ensure_ascii=False, indent=1))
+            return 0
+        except Exception as exc:
+            print("MANUAL ERROR:", str(exc)[:240])
+            return 1
     if not mode():
         print("La cuenta NO está en hedge mode. No se envían órdenes.")
         return 2
@@ -874,6 +1258,10 @@ def main() -> int:
     try:
         while True:
             try:
+                try:
+                    process_manual(c)
+                except Exception as exc:
+                    print("manual loop aviso:", str(exc)[:150])
                 manage()
                 st = load_state()
                 snap, ks = bot57.snapshot(c)

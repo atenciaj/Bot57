@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 $py  = "C:\Users\joseg\AppData\Local\hermes\tools\python-3.14.9+20261021-win32-x64\python.exe"
-$wd  = "C:\Users\joseg\HERMES\BOTS\BOT57"
+$wd  = "C:\Users\joseg\AppData\Local\hermes\profiles\quant\workspace\BOT-PROYECTO\BOT57"
 $out = Join-Path $wd "state\testnet57.log"
 $err = Join-Path $wd "state\testnet57.err.log"
 $env:PYTHONUNBUFFERED = "1"

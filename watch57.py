@@ -30,7 +30,8 @@ HB = STATE / "heartbeat57.json"
 LOG = STATE / "watch57.log"
 PID = STATE / "testnet57.pid"
 VBS = ROOT / "BOT57 TESTNET.vbs"
-WSCRIPT = r"C:\Windows\System32\wscript.exe"
+PKG_ROOT = ROOT.parent
+WATCH_STATE = STATE / "watch57.json"
 
 
 def log(msg: str) -> None:
@@ -101,6 +102,147 @@ def unprotected() -> str:
         return ""
 
 
+def _watch_state() -> dict:
+    try:
+        return json.loads(WATCH_STATE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_watch_state(d: dict) -> None:
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        WATCH_STATE.write_text(json.dumps(d, indent=1), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _mark(side: str) -> dict:
+    """Cuenta ciclos consecutivos del mismo lado sin stop; devuelve {n, since}."""
+    d = _watch_state()
+    e = d.get("unprotected", {}).get(side)
+    if not e:
+        e = d.setdefault("unprotected", {}).setdefault(side, {"n": 0, "since": time.time()})
+    e["n"] = int(e.get("n") or 0) + 1
+    _save_watch_state(d)
+    return e
+
+
+def _clear(side: str) -> None:
+    d = _watch_state()
+    if d.get("unprotected", {}).pop(side, None) is not None:
+        _save_watch_state(d)
+
+
+def protect(dry: bool = False, force: bool = False) -> str:
+    """Pone el stop/TP que falte en el exchange aunque el bucle esté muerto.
+
+    El 10-dic la posición quedó 3 h 12 min sin stop porque `manage()` murió y
+    nada más miraba la cuenta. Aquí el vigía actúa por su cuenta:
+
+      - posición con stop vivo           -> nada
+      - posición sin stop                -> repone el plan del estado o, si no
+                                            hay plan, un stop de emergencia a
+                                            `max_stop_pct` con TP a 2R
+      - 3 intentos fallidos seguidos     -> cierra a mercado y avisa
+
+    Solo actúa al segundo ciclo seguido del mismo lado (o con --force): así no
+    compite con un bucle vivo, que protege en el mismo segundo del fill. Las
+    órdenes que coloca se anotan en state/live.json para que `sweep_orphans`
+    no las cancele al arrancar como huérfanas.
+    """
+    sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(PKG_ROOT))
+    import testnet57 as t
+
+    t.load_env()
+    c = t.bot57.cfg()
+    try:
+        pos = [x for x in (t.positions() or []) if abs(float(x.get("positionAmt") or 0)) > 0]
+    except Exception as exc:
+        log(f"protector: no se pudo leer posiciones: {str(exc)[:120]}")
+        return ""
+    if not pos:
+        for side in list((_watch_state().get("unprotected") or {})):
+            _clear(side)
+        return ""
+    try:
+        algos = t.signed("GET", "/fapi/v1/openAlgoOrders", {}) or []
+    except Exception as exc:
+        log(f"protector: no se pudieron leer las condicionales: {str(exc)[:120]}")
+        return ""
+    st = t.load_state()
+    acts = []
+    for row in pos:
+        side = row.get("positionSide") or "BOTH"
+        amt = abs(float(row.get("positionAmt") or 0))
+        entry = float(row.get("entryPrice") or 0)
+        stops = [a for a in algos if a.get("positionSide") == side
+                 and str(a.get("type") or "").upper().startswith("STOP")]
+        p = (st.get("positions") or {}).get(side)
+        if stops:
+            _clear(side)
+            if not p:
+                acts.append(f"{side}: stop vivo pero sin plan en el estado (el bucle lo "
+                            f"adoptará al arrancar)")
+            continue
+        e = _mark(side)
+        if not force and dry is False and int(e["n"]) < 2 and time.time() - float(e["since"]) < 60:
+            acts.append(f"{side}: sin stop, primer aviso (ciclo {e['n']})")
+            continue
+        if p and p.get("stop"):
+            stop, target = t._levels(p, entry)
+            origen = "plan"
+        else:
+            pct = float(c.get("max_stop_pct", 1.2)) / 100.0
+            sgn = 1 if float(row.get("positionAmt") or 0) > 0 else -1
+            stop = entry * (1 - sgn * pct)
+            target = entry + sgn * 2 * abs(entry - stop)
+            p = {"symbol": c["symbol"], "side": side, "side_num": sgn, "entry": entry,
+                 "stop": stop, "target": target, "qty": amt,
+                 "risk_usd": round(amt * abs(entry - stop), 4),
+                 "opened_ts": int(time.time() * 1000)}
+            origen = "emergencia"
+        msg = (f"{side} qty={amt:g} entry={entry:.2f} stop={stop:.2f} "
+               f"tp={target:.2f} rr={abs(target-entry)/max(abs(entry-stop),1e-9):.2f} ({origen})")
+        if dry:
+            acts.append("DRY " + msg)
+            continue
+        try:
+            f = t.filters(c["symbol"])
+            if not p.get("stop_id") or not t.algo_exists(p["stop_id"]):
+                t.stop_place(side, p, f, amt, stop, c)
+            if not t.tp_alive(p):
+                t.tp_place(side, p, f, amt, c)
+        except Exception as exc:
+            log(f"protector FALLO {msg}: {str(exc)[:140]} (intento {e['n']}/3)")
+            if int(e["n"]) >= 3:
+                try:
+                    t.tp_cancel(p)
+                    t.algo_cancel(p.get("stop_id"))
+                    t._close(c["symbol"], side, amt, t.filters(c["symbol"]))
+                    log(f"protector: 3 fallos, {side} cerrado a mercado")
+                    t.alert(f"protector cerró {side} a mercado: no se pudo poner stop",
+                            level="incidente")
+                    (st.get("positions") or {}).pop(side, None)
+                    _clear(side)
+                except Exception as exc2:
+                    log(f"protector: el cierre de emergencia también falló: {str(exc2)[:120]}")
+            acts.append(f"{side}: FALLO al proteger ({str(exc)[:60]})")
+            continue
+        _clear(side)
+        p.update({"stop": stop, "target": target, "qty": amt, "entry": entry,
+                  "side_num": 1 if float(row.get("positionAmt") or 0) > 0 else -1})
+        st.setdefault("positions", {})[side] = p
+        acts.append(msg)
+        log(f"protector colocó protección: {msg} stop_id={p.get('stop_id')} "
+            f"tp={p.get('tp_order_id') or p.get('tp_id')}")
+        t.alert(f"protector puso stop a {side} en {stop:.2f} ({origen})", level="incidente")
+    if acts and not dry:
+        t.save_state(st)
+    return "; ".join(acts)
+
+
 def hold_awake() -> bool:
     """Pide a Windows que no se duerma mientras el vigía esté vivo.
 
@@ -124,6 +266,9 @@ def main() -> int:
     ap.add_argument("--grace", type=float, default=120.0, help="espera tras relanzar antes de insistir")
     ap.add_argument("--interval", type=float, default=60.0)
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--no-protect", action="store_true", help="solo vigila, no pone stops")
+    ap.add_argument("--protect-now", action="store_true", help="protege ya, sin esperar 2 ciclos")
+    ap.add_argument("--protect-dry", action="store_true", help="informa de lo que pondría")
     args = ap.parse_args()
     age, pid = heartbeat()
     log(f"vigía arrancado · latido {age:.0f}s · pid {pid} · vivo {pid_alive(pid)} · "
@@ -149,6 +294,13 @@ def main() -> int:
             warned = u
         elif not u:
             warned = ""
+        if not args.no_protect:
+            try:
+                r = protect(dry=args.protect_dry, force=args.protect_now)
+                if r:
+                    log(f"protector: {r}")
+            except Exception as exc:
+                log(f"protector error: {str(exc)[:150]}")
         if args.once:
             return 0
         time.sleep(args.interval)
