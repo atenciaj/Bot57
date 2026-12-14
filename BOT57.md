@@ -63,6 +63,21 @@ ausencia de objetivo sintético.
 ## Repositorio publicado
 
 `https://github.com/atenciaj/Bot57` (público, rama `main`, 124 ficheros, ~11 MB).
+
+El panel se publica aparte: **`https://github.com/atenciaj/bot57-desk`** (público,
+`main`, 60 ficheros, 5,9 MB). Arranque desde un clon limpio:
+
+```
+git clone https://github.com/atenciaj/bot57-desk.git
+cd bot57-desk
+python DESK/serve.py --port 8766      # o doble clic en "Abrir BOT DESK.vbs"
+```
+
+`serve.py` resuelve el bot en este orden: `../BOT57` (árbol de trabajo) → `BOT57/`
+dentro del repo → `BOTS/BOT57/` (copia congelada del 10-dic, sin heartbeat). Si
+solo existe la congelada, el panel abre en FLAT: no es que el bot esté muerto, es
+que está mirando a otro sitio.
+
 Fuera del repo por `.gitignore`: `state/`, `backtest/data/` (133 MB de velas), `.env*`,
 `*.db`, `*.log`. Un clon limpio arranca sin dependencias externas; verificado el
 2026-12-14 clonando en un directorio temporal:
