@@ -525,13 +525,16 @@ def save_state(st: dict) -> None:
 
 def check() -> int:
     try:
+        # El estado se valida PRIMERO: un live.json ilegible es un fallo local y
+        # debe salir 3 aunque falten claves o red (en un clon sin .env el orden
+        # antiguo devolvía 2 y escondía el estado roto).
+        st = load_state()
         key, _ = credentials()
         print("claves BOT57: presentes")
         print("base:", base())
         print("hedge mode:", mode())
         print("balance:", account())
         print("posiciones:", [(p["symbol"], p["positionSide"], p["positionAmt"]) for p in positions()])
-        st = load_state()
         print("límites:", [(k, v.get("entry"), v.get("order_id")) for k, v in st.get("pending", {}).items()])
         if not mode():
             print("Para activar hedge SOLO en esta cuenta separada: python testnet57.py --enable-hedge")
