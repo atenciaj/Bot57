@@ -704,6 +704,66 @@ en curso sin parcial (`part_qty = 0` no ejecuta el bloque, el stop ya no se muev
 a 26/mes). Mientras eso no llegue, BOT57 se queda en **testnet**, no en real.
 
 
+## Revisión de código y parches de riesgo (medido 2026-12-14)
+
+Auditoría del camino en vivo, sin tocar parámetros. Siete fallos reales corregidos en
+`testnet57.py` y `bot57.py`, cada uno con su prueba.
+
+| # | fallo | efecto en vivo | corrección |
+|---|---|---|---|
+| 1 | el parcial a 1 R estaba **hardcodeado al 50 %**; `partial_pct` no se leía | con `partial_pct: 0.0` el bot seguía cerrando medio trade a 1 R y moviendo el stop a break-even: **−0,214 R/op** frente a la config medida | `_partial_qty()` lee `partial_pct` y `partial_at_r`; con 0 devuelve 0 y el bloque no se ejecuta |
+| 2 | al cerrar por stop o TP no se cancelaba la orden contraria | el stop que sobraba cerraba la **siguiente** posición del mismo lado | `algo_cancel`/`tp_cancel` antes de cerrar y `_drop_protection` al detectar cierre externo |
+| 3 | cualquier excepción al consultar el stop se leía como «orden perdida» | un corte de red reponía un stop duplicado o cerraba a mercado una posición protegida | `algo_state()`/`tp_state()` devuelven `live`/`gone`/`unknown`; con `unknown` se **reintenta** el ciclo, sin reponer ni liquidar |
+| 4 | la cancelación de un límite caducado se daba por hecha | si el DELETE fallaba o la orden ya estaba llena, salía de `pending` y podía llenarse **sin stop** | tras cancelar se **re-consulta la orden**; solo se retira de `pending` si el estado confirma cancelada |
+| 5 | `live.json` ilegible se leía como `{}` | al arrancar, el barrido de huérfanos cancelaba los **stops reales** | se aparta a `live.corrupt.<epoch>.json` y el proceso **aborta** con `SystemExit` pidiendo `--check` |
+| 6 | los cierres reconstruidos desde el exchange no descontaban la comisión | el PnL del ledger salía bruto y `reason` ponía «target» a cualquier cierre | `pnl = Σ realizedPnl − Σ commission`, columna `fee`, y `reason` se decide comparando con stop y target (`otro` si no encaja) |
+| 7 | `filters()` descargaba `exchangeInfo` (~1 MB, 800 símbolos) en cada uso; `snapshot()` no cacheaba | el ciclo gastaba segundos de red por vuelta | caché con TTL: `filters` 1.800 s, `snapshot` 25 s (con copia, para que nadie mute lo cacheado) |
+
+**Añadido a la guarda del barrido:** antes de cancelar nada, `sweep_orphans()` lee
+`/fapi/v2/positionRisk`; si hay posiciones en el exchange que el estado no conoce, o si
+la consulta falla, **no barre** y lo avisa.
+
+### Medición de la caché (dos llamadas seguidas, 2026-12-14)
+
+| llamada | 1.ª (red) | 2.ª (caché) | factor |
+|---|---|---|---|
+| `filters("BTCUSDT")` | 0,540 s | 0,000015 s | ×36.000 |
+| `snapshot(cfg)` | 1,740 s | 0,002630 s | ×660 |
+
+Un ciclo pedía el mapa 2–3 veces y los filtros hasta 5: de ~6 s de red a ~2 s.
+
+### Pruebas (todas en verde, 2026-12-14)
+
+```
+python tests/test_manage57.py        # 30 comprobaciones nuevas: los 7 fallos
+python tests/test_manual57.py        # 29 OK
+python tests/test_reglas_2026_12_12.py   # FALLOS: ninguno
+python tests/test_protector_watch.py     # FALLOS: ninguno
+```
+
+`test_manage57.py` usa un exchange simulado (`unittest.mock`) y un `state/` temporal: no
+toca red ni el estado del bot. Cubre la terna `live|gone|unknown`, el parcial con
+`partial_pct` 0/50, el `SystemExit` de `live.json`, el neto de comisión, el barrido
+bloqueado por posición desconocida y que un stop `unknown` ni se repone ni se liquida.
+
+### Dato del ledger que confirma el fallo 6
+
+La fila `2026-12-13 21:18 LONG 47408.5 → 47402.8, r −0,024, reason target` es un cierre
+perdedor etiquetado «target»: con la corrección se anota `otro`. No hay ninguna fila
+`parcial` en el ledger (4 filas, todas `qty 0.002` cerradas enteras).
+
+### Lo que sigue pendiente
+
+* **`newClientOrderId` + conciliación por ciclo**: si se pierde la respuesta al enviar una
+  orden, el bot no la registra. Hoy la red de seguridad es `--check` y el barrido; la
+  adopción automática de posiciones huérfanas **no** está implementada (no se pudo probar
+  hoy: el límite `max_trades_day 4` ya estaba consumido en testnet).
+* **`liqmap` importado desde `../BOT56`**: el repo no arranca recién clonado.
+* **paper ≠ live**: `state/paper.json` corre otra estrategia (detect/barrido/rechazo), así
+  que sus cifras no son comparables con las del live.
+
+
+
 
 
 

@@ -154,7 +154,21 @@ def mark(symbol: str) -> float:
     return float(signed("GET", "/fapi/v1/premiumIndex", {"symbol": symbol})["markPrice"])
 
 
-def filters(symbol: str) -> dict:
+_FILTER_CACHE: dict = {}
+
+
+def filters(symbol: str, ttl: float = 1800.0) -> dict:
+    """Filtros del par, cacheados `ttl` segundos.
+
+    `/fapi/v1/exchangeInfo` pesa ~1 MB y devuelve los ~800 símbolos; pedirlo en
+    cada ciclo (y varias veces dentro del mismo ciclo) es la mayor parte del
+    tiempo de red del bot. Los filtros de un par cambian como mucho una vez al
+    día, así que 30 minutos es conservador.
+    """
+    now = time.time()
+    hit = _FILTER_CACHE.get(symbol)
+    if hit and now - hit[0] < ttl:
+        return hit[1]
     # Se reutiliza el exchangeInfo público de BOT56.
     try:
         info = json.load(urllib.request.urlopen(
@@ -164,11 +178,13 @@ def filters(symbol: str) -> dict:
                 f = {x["filterType"]: x for x in s["filters"]}
                 tick = float(f["PRICE_FILTER"]["tickSize"])
                 step = float(f["LOT_SIZE"]["stepSize"])
-                return {"tick": tick, "step": step,
-                        "price_dec": max(0, int(round(-math.log10(tick)))),
-                        "qty_dec": max(0, int(round(-math.log10(step)))),
-                        "min_qty": float(f["LOT_SIZE"]["minQty"]),
-                        "min_notional": float(f.get("MIN_NOTIONAL", {}).get("notional", 5))}
+                out = {"tick": tick, "step": step,
+                       "price_dec": max(0, int(round(-math.log10(tick)))),
+                       "qty_dec": max(0, int(round(-math.log10(step)))),
+                       "min_qty": float(f["LOT_SIZE"]["minQty"]),
+                       "min_notional": float(f.get("MIN_NOTIONAL", {}).get("notional", 5))}
+                _FILTER_CACHE[symbol] = (now, out)
+                return out
     except Exception:
         pass
     return {"tick": 0.1, "step": 0.001, "price_dec": 1, "qty_dec": 3,
@@ -218,13 +234,23 @@ def tp_cancel(p: dict) -> None:
     algo_cancel(p.get("tp_id"))
 
 
-def tp_alive(p: dict) -> bool:
+def tp_state(p: dict) -> str:
+    """'live' | 'gone' | 'unknown' para el objetivo (límite en reposo o condicional)."""
     if p.get("tp_order_id"):
         try:
-            return order(p.get("symbol", "BTCUSDT"), p["tp_order_id"]).get("status") == "NEW"
-        except Exception:
-            return False
-    return algo_exists(p.get("tp_id"))
+            got = order(p.get("symbol", "BTCUSDT"), p["tp_order_id"])
+        except Exception as exc:
+            msg = str(exc)
+            if any(k in msg for k in ALGO_GONE):
+                return "gone"
+            print("tp_state desconocido:", p["tp_order_id"], msg[:120])
+            return "unknown"
+        return "live" if got.get("status") in ("NEW", "PARTIALLY_FILLED") else "gone"
+    return algo_state(p.get("tp_id"))
+
+
+def tp_alive(p: dict) -> bool:
+    return tp_state(p) == "live"
 
 
 def tp_place(name: str, p: dict, f: dict, qty: float, c: dict) -> dict:
@@ -263,14 +289,33 @@ def stop_place(name: str, p: dict, f: dict, qty: float, price: float, c: dict) -
     return o
 
 
-def algo_exists(aid) -> bool:
+ALGO_GONE = ("-2011", "-2013", "does not exist", "Unknown order", "Order does not exist")
+
+
+def algo_state(aid) -> str:
+    """'live' | 'gone' | 'unknown'.
+
+    El venue responde -2013 "Order does not exist." a un algoId inexistente
+    (medido en testnet el 2026-12-14). Un timeout o un 5xx NO es 'gone':
+    tratarlo como ausencia repone un stop duplicado o cierra a mercado una
+    posición que estaba bien protegida.
+    """
     if not aid:
-        return False
+        return "gone"
     try:
         r = signed("GET", "/fapi/v1/algoOrder", {"algoId": aid})
-        return r.get("algoStatus") in ("NEW", "TRIGGERED") and int(r.get("triggerTime") or 0) == 0
-    except Exception:
-        return False
+    except Exception as exc:
+        msg = str(exc)
+        if any(k in msg for k in ALGO_GONE):
+            return "gone"
+        print("algo_state desconocido:", aid, msg[:120])
+        return "unknown"
+    alive = r.get("algoStatus") in ("NEW", "TRIGGERED") and int(r.get("triggerTime") or 0) == 0
+    return "live" if alive else "gone"
+
+
+def algo_exists(aid) -> bool:
+    return algo_state(aid) == "live"
 
 
 def sweep_orphans(st: dict) -> None:
@@ -284,6 +329,20 @@ def sweep_orphans(st: dict) -> None:
         for k in ("stop_id", "tp_id", "tp_order_id", "order_id"):
             if p.get(k):
                 keep.add(int(p[k]))
+    # Guarda: si el exchange tiene posiciones abiertas que el estado no conoce
+    # (live.json perdido o de otra cuenta), barrer cancelaría sus stops reales.
+    try:
+        live_pos = [x for x in (signed("GET", "/fapi/v2/positionRisk", {}) or [])
+                    if abs(float(x.get("positionAmt") or 0)) > 0]
+    except Exception as exc:
+        print("sweep cancelado: no se pudo leer posiciones:", str(exc)[:120])
+        return
+    known = {str(p.get("symbol") or "") for p in (st.get("positions") or {}).values()}
+    huerfanas = [x for x in live_pos if x.get("symbol") not in known]
+    if huerfanas:
+        print("sweep cancelado:", len(huerfanas), "posición(es) en el exchange que el estado no conoce:",
+              [(x.get("symbol"), x.get("positionSide"), x.get("positionAmt")) for x in huerfanas])
+        return
     try:
         algos = signed("GET", "/fapi/v1/openAlgoOrders", {}) or []
     except Exception as exc:
@@ -422,9 +481,24 @@ def can_open_live(st: dict, sig: dict, c: dict) -> tuple[bool, str]:
 
 
 def load_state() -> dict:
-    try:
-        st = json.loads(STATE.read_text(encoding="utf-8"))
-    except Exception:
+    if STATE.exists():
+        try:
+            st = json.loads(STATE.read_text(encoding="utf-8"))
+            if not isinstance(st, dict):
+                raise ValueError("live.json no contiene un objeto")
+        except Exception as exc:
+            # Estado ilegible NO es estado vacío: con {} el barrido de huérfanos
+            # cancelaría los stops reales y el bot olvidaría las posiciones
+            # abiertas. Se aparta el fichero y se para: la decisión es del humano.
+            bad = STATE.with_name(f"live.corrupt.{int(time.time())}.json")
+            try:
+                STATE.replace(bad)
+            except Exception:
+                bad = STATE
+            raise SystemExit(
+                f"live.json ilegible ({exc}); apartado en {bad.name}. "
+                "Reconciliar con --check antes de relanzar.")
+    else:
         st = {}
     st.setdefault("positions", {})
     st.setdefault("pending", {})
@@ -550,46 +624,63 @@ def _ledger_row(p: dict, side_name: str, entry: float, exit_px: float, qty: floa
     }
 
 
-def _record_external(st: dict, side_name: str, p: dict) -> None:
-    """Reconstruye un cierre ejecutado por el stop/TP del exchange."""
+def _record_external(st: dict, side_name: str, p: dict) -> bool:
+    """Reconstruye un cierre ejecutado por el stop/TP del exchange.
+
+    Devuelve False si no hay fills con los que reconstruirlo: el que llama no
+    debe borrar la posición, porque una operación que no llega al ledger no
+    existe para la atribución.
+    """
     start = int(p.get("opened_ts") or 0)
     if not start:
-        return
+        return False
     try:
         fills = signed("GET", "/fapi/v1/userTrades", {
             "symbol": p.get("symbol", "BTCUSDT"), "startTime": max(0, start - 5000),
             "limit": 100})
-    except Exception:
-        return
+    except Exception as exc:
+        print("fills para conciliar:", str(exc)[:120])
+        return False
     if not isinstance(fills, list):
-        return
+        return False
     close_side = "SELL" if side_name == "LONG" else "BUY"
     rows = [x for x in fills
             if x.get("positionSide") == side_name and x.get("side") == close_side
             and int(x.get("time") or 0) >= start - 5000]
     if not rows:
-        return
+        return False
     qty = sum(float(x.get("qty") or 0) for x in rows)
     if qty <= 0:
-        return
+        return False
     exit_px = sum(float(x.get("price") or 0) * float(x.get("qty") or 0) for x in rows) / qty
-    pnl = sum(float(x.get("realizedPnl") or 0) for x in rows)
+    # Neto de comisiones: la fila del ledger se compara con el backtest, que ya
+    # descuenta fee y slippage en los dos lados.
+    fee = sum(float(x.get("commission") or 0) for x in rows)
+    pnl = sum(float(x.get("realizedPnl") or 0) for x in rows) - fee
     entry = float(p.get("entry") or 0)
     side = 1 if side_name == "LONG" else -1
-    reason = "stop" if (side == 1 and exit_px <= float(p.get("stop") or exit_px)) or \
-                      (side == -1 and exit_px >= float(p.get("stop") or exit_px)) else "target"
+    stop_px, tgt_px = float(p.get("stop") or 0), float(p.get("target") or 0)
+    if stop_px and ((side == 1 and exit_px <= stop_px * 1.001)
+                    or (side == -1 and exit_px >= stop_px * 0.999)):
+        reason = "stop"
+    elif tgt_px and ((side == 1 and exit_px >= tgt_px * 0.999)
+                     or (side == -1 and exit_px <= tgt_px * 1.001)):
+        reason = "target"
+    else:
+        reason = "otro"          # cierre manual o liquidación: no es ni stop ni TP
     st.setdefault("trades", []).append({
         "ts": int(time.time() * 1000), "exit_ts": int(time.time() * 1000),
         "symbol": p.get("symbol", "BTCUSDT"), "side": side, "entry": entry,
         "exit": round(exit_px, 4), "qty": round(qty, 8), "pnl": round(pnl, 4),
-        "reason": reason, "order_id": rows[-1].get("orderId"),
+        "fee": round(fee, 6), "reason": reason, "order_id": rows[-1].get("orderId"),
         "risk_usd": float(p.get("risk_usd") or 0),
     })
     st["trades"] = st["trades"][-200:]
     append_ledger(_ledger_row(p, side_name, entry, exit_px, qty, pnl, reason,
                               rows[-1].get("orderId"), "exchange"))
-    print(f"CIERRE EXCHANGE {side_name} {entry} -> {exit_px:.2f} pnl={pnl:+.4f}")
+    print(f"CIERRE EXCHANGE {side_name} {entry} -> {exit_px:.2f} pnl={pnl:+.4f} fee={fee:.4f} ({reason})")
     alert(f"cierre {side_name} por {reason}: {pnl:+.2f} USDT", level="cierre")
+    return True
 
 
 def prepare(symbol: str, c: dict) -> None:
@@ -856,9 +947,24 @@ def manage() -> None:
                 signed("DELETE", "/fapi/v1/order", {"symbol": p["symbol"], "orderId": p["order_id"]})
             except Exception as exc:
                 print("cancel limit:", str(exc)[:120])
-            if float(o.get("executedQty") or 0) > 0:
-                if _promote(st, name, o):
+            # Tras el intento manda el estado real: una cancelación fallida no
+            # autoriza a olvidar la orden, que puede llenarse y quedarse sin
+            # stop porque ya salió de `pending`.
+            try:
+                o2 = order(p["symbol"], p["order_id"])
+            except Exception as exc:
+                print(f"LIMIT {name}: estado desconocido tras cancelar, se reintenta:", str(exc)[:120])
+                continue
+            status2 = o2.get("status") or status
+            if status2 in ("FILLED", "PARTIALLY_FILLED") and float(o2.get("executedQty") or 0) > 0:
+                if _promote(st, name, o2):
                     changed = True
+                elif not position(name, p["symbol"]):
+                    changed = _retire_filled(st, name, p, o2) or changed
+                else:
+                    print(f"LIMIT {name} con ejecución y sin promover; se reintenta")
+            elif status2 == "NEW":
+                print(f"LIMIT {name} sigue viva tras intentar cancelarla; se reintenta")
             else:
                 st["pending"].pop(name, None)
                 changed = True
@@ -866,15 +972,37 @@ def manage() -> None:
     for name, p in list(st["positions"].items()):
         pos = position(name, p["symbol"])
         if not pos:
-            _record_external(st, name, p)
-            st["positions"].pop(name, None)
-            changed = True
+            # La posición la cerró el exchange (stop/TP disparado). Las órdenes
+            # propias que quedaron vivas se cancelan aquí: si sobreviven, cuando
+            # se abra la siguiente posición del mismo lado la cerrarán a un
+            # precio que no le corresponde.
+            _drop_protection(p)
+            if _record_external(st, name, p):
+                st["positions"].pop(name, None)
+                changed = True
+            else:
+                # Sin fills no hay fila en el ledger: se reintenta; a la tercera
+                # se suelta con aviso para que el bot no quede bloqueado.
+                p["reconcile_tries"] = int(p.get("reconcile_tries") or 0) + 1
+                changed = True
+                if p["reconcile_tries"] >= 3:
+                    print(f"POSICION {name} cerrada y sin fills; se suelta sin registrar")
+                    st["positions"].pop(name, None)
+                else:
+                    print(f"POSICION {name} cerrada; sin fills para conciliar (intento {p['reconcile_tries']})")
             continue
         px = mark(p["symbol"])
         side = 1 if name == "LONG" else -1
         f = filters(p["symbol"])
-        # Si el exchange perdió una condicional, se repone antes de seguir.
-        if not algo_exists(p.get("stop_id")):
+        # Si el exchange perdió la condicional, se repone. Si no se pudo saber
+        # (timeout / 5xx), no se toca nada este ciclo: reponer a ciegas deja dos
+        # stops vivos y cerrar a mercado liquida una posición bien protegida.
+        stop_state = algo_state(p.get("stop_id"))
+        stop_hit = (side == 1 and px <= p["stop"]) or (side == -1 and px >= p["stop"])
+        if stop_state == "unknown" and not stop_hit:
+            print(f"STOP estado desconocido {name}; se reintenta el siguiente ciclo")
+            continue
+        if stop_state == "gone":
             try:
                 stop_place(name, p, f, abs(float(pos["positionAmt"])), float(p["stop"]), c)
                 print(f"STOP repuesto {name} {p['stop_id']}")
@@ -892,69 +1020,94 @@ def manage() -> None:
             algo_cancel(p.get("tp_id"))      # migra el TP condicional a límite en reposo
             p.pop("tp_id", None)
             changed = True
-        if not tp_alive(p):
+        tp_state_now = tp_state(p)
+        if tp_state_now == "gone":
             try:
                 tp_place(name, p, f, abs(float(pos["positionAmt"])), c)
                 print(f"TP repuesto {name} {p.get('tp_order_id') or p.get('tp_id')} ({c.get('tp_mode')})")
                 changed = True
             except Exception as exc:
                 print("TP perdido; queda el stop:", exc)
-        if (side == 1 and px <= p["stop"]) or (side == -1 and px >= p["stop"]):
+        if stop_hit:
             amt = abs(float(pos["positionAmt"]))
             tp_cancel(p)                     # que no quede un límite vivo sin posición
+            algo_cancel(p.get("stop_id"))    # ni el condicional, ya lo cerramos nosotros
+            p.pop("stop_id", None)
             o = _close(p["symbol"], name, amt, f)
             _record(st, name, p, px, amt, "stop", o)
             st["positions"].pop(name, None)
             changed = True
             continue
         # Cerrando por software solo si el TP del exchange ya no existe (red de seguridad).
-        if not tp_alive(p) and ((side == 1 and px >= p["target"])
-                                or (side == -1 and px <= p["target"])):
+        if tp_state_now == "gone" and ((side == 1 and px >= p["target"])
+                                       or (side == -1 and px <= p["target"])):
             amt = abs(float(pos["positionAmt"]))
-            f = filters(p["symbol"])
             tp_cancel(p)
+            algo_cancel(p.get("stop_id"))
+            p.pop("stop_id", None)
             o = _close(p["symbol"], name, amt, f)
             _record(st, name, p, px, amt, "target", o)
             st["positions"].pop(name, None)
             changed = True
             continue
 
-        # Parcial del 50 % a 1R y stop a break-even.
-        if not p.get("partial"):
-            entry = float(p["entry"])
-            risk = abs(entry - float(p["stop"]))
-            trigger = entry + side * risk
-            reached = (side == 1 and px >= trigger) or (side == -1 and px <= trigger)
-            if reached:
-                f = filters(p["symbol"])
-                amt = abs(float(pos["positionAmt"]))
-                part = float(fq(amt * 0.5, f))
-                if part > 0 and part >= float(f["min_qty"]) and part * px >= float(f["min_notional"]):
-                    try:
-                        o = _close(p["symbol"], name, part, f)
-                        _record(st, name, p, px, part, "parcial", o)
-                        time.sleep(0.5)
-                        remain = abs(float(position(name, p["symbol"])["positionAmt"]))
-                        algo_cancel(p.get("stop_id"))
-                        tp_cancel(p)
-                        p.update({"qty": remain, "stop": entry, "partial": True, "partial_qty": part})
-                        stop_place(name, p, f, remain, entry, c)
-                        tp_place(name, p, f, remain, c)
-                        print(f"PARCIAL {name} {part} a {px:.2f}; stop BE {entry:.2f}")
-                        changed = True
-                    except Exception as exc:
-                        print("partial error:", exc)
-                        # Si falló la reposición, no dejamos la posición sin stop.
-                        try:
-                            algo_cancel(p.get("stop_id"))
-                            tp_cancel(p)
-                            _close(p["symbol"], name, abs(float(position(name, p["symbol"])["positionAmt"])), f)
-                        except Exception:
-                            pass
-                        st["positions"].pop(name, None)
-                        changed = True
+        # Parcial a `partial_at_r` según `partial_pct` de la config (0 = sin parcial).
+        # Este bloque es la única implementación que corre en vivo: si no lee la
+        # config, cambiar `partial_pct` en config.json no tiene ningún efecto.
+        amt = abs(float(pos["positionAmt"]))
+        part = _partial_qty(p, c, side, px, amt, f)
+        if part:
+            try:
+                o = _close(p["symbol"], name, part, f)
+                _record(st, name, p, px, part, "parcial", o)
+                time.sleep(0.5)
+                remain = abs(float(position(name, p["symbol"])["positionAmt"]))
+                algo_cancel(p.get("stop_id"))
+                tp_cancel(p)
+                p.update({"qty": remain, "stop": float(p["entry"]), "partial": True,
+                          "partial_qty": part})
+                stop_place(name, p, f, remain, float(p["entry"]), c)
+                tp_place(name, p, f, remain, c)
+                print(f"PARCIAL {name} {part} a {px:.2f}; stop BE {p['stop']:.2f}")
+                changed = True
+            except Exception as exc:
+                print("partial error:", exc)
+                # Si falló la reposición, no dejamos la posición sin stop.
+                try:
+                    algo_cancel(p.get("stop_id"))
+                    tp_cancel(p)
+                    _close(p["symbol"], name, abs(float(position(name, p["symbol"])["positionAmt"])), f)
+                except Exception:
+                    pass
+                st["positions"].pop(name, None)
+                changed = True
     if changed:
         save_state(st)
+
+
+def _partial_qty(p: dict, c: dict, side: int, px: float, amt: float, f: dict) -> float:
+    """Cantidad a cerrar en el parcial; 0 si no toca.
+
+    `partial_pct` 0 desactiva el parcial por completo: no se cierra nada ni se
+    mueve el stop a break-even. Es la palanca que el backtest mide como
+    diferencia entre −0,152 R y +0,062 R por operación.
+    """
+    part_pct = float(c.get("partial_pct") or 0.0)
+    if part_pct <= 0 or p.get("partial") or amt <= 0:
+        return 0.0
+    entry = float(p["entry"])
+    risk = abs(entry - float(p["stop"]))
+    if risk <= 0:
+        return 0.0
+    trigger = entry + side * risk * float(c.get("partial_at_r") or 1.0)
+    if not ((side == 1 and px >= trigger) or (side == -1 and px <= trigger)):
+        return 0.0
+    part = float(fq(amt * part_pct / 100.0, f))
+    if part <= 0 or part < float(f["min_qty"]) or part * px < float(f["min_notional"]):
+        return 0.0
+    if part >= amt:          # un parcial que cierra todo no es un parcial
+        return 0.0
+    return part
 
 
 def _manual_levels(side_name: str, entry: float, c: dict) -> tuple[float, float, str]:

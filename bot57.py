@@ -14,6 +14,7 @@ con una cuenta/API key separada.
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import json
 import math
@@ -503,14 +504,32 @@ def align_to_venue(snap: dict, ks: list[list], c: dict) -> tuple[dict, list[list
     return snap, kout, s
 
 
-def snapshot(c: dict) -> tuple[dict, list[list]]:
+_SNAP_CACHE: dict = {"ts": 0.0, "key": "", "val": None}
+
+
+def snapshot(c: dict, ttl: float = 25.0, force: bool = False) -> tuple[dict, list[list]]:
+    """Mapa 100x del par, memoizado `ttl` segundos.
+
+    Un ciclo de 15 s pide el mapa 2-3 veces (entrada, manual, panel) y
+    `liqmap.snapshot` descarga velas y open interest en cada llamada. El mapa
+    no cambia dentro de la misma vela, así que se reutiliza; se devuelve copia
+    para que nadie altere el objeto cacheado.
+    """
+    key = "|".join(str(c.get(k)) for k in
+                   ("symbol", "bucket_pct", "min_zone_score", "min_len"))
+    now = time.time()
+    if (not force and _SNAP_CACHE["val"] is not None and _SNAP_CACHE["key"] == key
+            and now - float(_SNAP_CACHE["ts"]) < ttl):
+        snap, ks = _SNAP_CACHE["val"]
+        return copy.deepcopy(snap), copy.deepcopy(ks)
     ks = liqmap.klines(c["symbol"], "5m", 500)
     snap = liqmap.snapshot(c["symbol"], "5m", "5m", limit=500,
                            bucket_pct=float(c["bucket_pct"]),
                            min_score=float(c["min_zone_score"]),
                            min_len=int(c["min_len"]), window=3)
     snap, ks, _ = align_to_venue(snap, ks, c)
-    return snap, ks
+    _SNAP_CACHE.update(ts=now, key=key, val=(snap, ks))
+    return copy.deepcopy(snap), copy.deepcopy(ks)
 
 
 def nearest_zones(snap: dict) -> tuple[dict | None, dict | None]:
