@@ -758,7 +758,10 @@ perdedor etiquetado «target»: con la corrección se anota `otro`. No hay ningu
   orden, el bot no la registra. Hoy la red de seguridad es `--check` y el barrido; la
   adopción automática de posiciones huérfanas **no** está implementada (no se pudo probar
   hoy: el límite `max_trades_day 4` ya estaba consumido en testnet).
-* **`liqmap` importado desde `../BOT56`**: el repo no arranca recién clonado.
+* **`liqmap` ya viaja dentro del repo** (resuelto el 2026-12-14): se copió desde
+  `../BOT56` (idéntico, md5 `a84b62d5`) a `BOT57/liqmap.py`; `bot57.py` y
+  `backtest/backtest57.py` lo buscan en la raíz del repo. Solo stdlib, sin
+  dependencias. Un clon limpio arranca sin BOT56.
 * **paper ≠ live**: `state/paper.json` corre otra estrategia (detect/barrido/rechazo), así
   que sus cifras no son comparables con las del live.
 

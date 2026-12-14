@@ -26,8 +26,10 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-B56 = ROOT.parent / "BOT56"
-sys.path.insert(0, str(B56))
+# liqmap viaja DENTRO de este repo (el 2026-12-14 se copió desde BOT56, idéntico
+# byte a byte, md5 a84b62d5). Antes se importaba de ../BOT56 y un clon limpio no
+# arrancaba. La copia local manda: es la que se prueba y la que se publica.
+sys.path.insert(0, str(ROOT))
 import liqmap  # noqa: E402
 
 STATE = ROOT / "state"

@@ -24,7 +24,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent
 BOT = ROOT.parent
-sys.path.insert(0, str(BOT.parent / "BOT56"))
+sys.path.insert(0, str(BOT))          # liqmap vive en el propio repo, junto a bot57.py
 import liqmap  # noqa: E402
 
 MMR = 0.005
