@@ -825,6 +825,23 @@ def _promote(st: dict, name: str, o: dict | None = None) -> bool:
     try:
         _protect(name, p, pos, f, fill_ts)
     except Exception as exc:
+        # Si el STOP ya está vivo en el exchange, la posición NO está desnuda:
+        # cerrar a mercado por un fallo del TP (p. ej. -2022 al intentar un
+        # segundo cierre) convierte un error transitorio en una pérdida segura.
+        # Se guarda el estado con el stop_id y se reintenta la protección en el
+        # ciclo siguiente; solo se liquida si de verdad falta el stop.
+        stop_vivo = bool(p.get("stop_id")) and algo_exists(p["stop_id"])
+        if stop_vivo:
+            print(f"protección parcial {name}: stop vivo, reintento TP; no cierro "
+                  f"({str(exc)[:120]})")
+            try:
+                save_state(st)
+            except Exception:  # noqa: BLE001
+                pass
+            if not p.get("partial_protect_alert"):
+                alert(f"stop vivo en {name}, TP falló: reintento ({str(exc)[:80]})", level="warn")
+                p["partial_protect_alert"] = True
+            return False
         print("fill sin stop/tp, cerrando:", exc)
         if not p.get("no_stop_alerted"):
             alert(f"FILL SIN STOP en {name}: cierro a mercado ({str(exc)[:80]})", level="incidente")

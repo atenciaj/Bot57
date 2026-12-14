@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
 import subprocess
 import sys
 import time
@@ -45,12 +47,38 @@ def log(msg: str) -> None:
 def pid_alive(pid: int) -> bool:
     if not pid:
         return False
+    if os.name != "nt":
+        try:
+            os.kill(int(pid), 0)          # señal 0 = solo preguntar si existe
+            return True
+        except OSError:
+            return False
     try:
         out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                              capture_output=True, text=True, timeout=20).stdout
         return str(pid) in out
     except Exception:
         return False
+
+
+def kill_pid(pid: int) -> None:
+    """Mata el bucle colgado: SIGTERM y, si no cede en 3 s, SIGKILL."""
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, timeout=15)
+        except Exception:
+            pass
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.kill(int(pid), sig)
+        except OSError:
+            return
+        for _ in range(15):
+            if not pid_alive(pid):
+                return
+            time.sleep(0.2)
 
 
 def heartbeat() -> tuple[float, int]:
@@ -82,6 +110,9 @@ def _estado_legible() -> tuple[bool, str]:
 
 def launch() -> bool:
     """Lanza el bot desprendido del árbol de este proceso (vía WMI)."""
+    if (STATE / "WATCH_OFF").exists():
+        log("vigilancia en pausa (state/WATCH_OFF): no relanzo")
+        return False
     ok, why = _estado_legible()
     if not ok:
         # Relanzar con live.json ilegible es un bucle de arranques muertos: el
@@ -92,6 +123,24 @@ def launch() -> bool:
     cmd = f'wscript.exe "{VBS}"'
     ps = ("Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
           f"-Arguments @{{CommandLine='{cmd}'}} | Select-Object -ExpandProperty ReturnValue")
+    if os.name != "nt":
+        # POSIX: Popen desprendido del árbol (nueva sesión) y log sin búfer.
+        try:
+            loop_s = "15"
+            try:
+                cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+                loop_s = str(int(cfg.get("loop_seconds") or 15))
+            except Exception:
+                pass
+            fh = open(STATE / "testnet57.out", "ab", buffering=0)
+            p = subprocess.Popen([sys.executable, "-u", "testnet57.py", "--loop", loop_s],
+                                 cwd=str(ROOT), stdout=fh, stderr=subprocess.STDOUT,
+                                 start_new_session=True)
+            log(f"lanzado por Popen: pid {p.pid} loop {loop_s}s")
+            return True
+        except Exception as exc:
+            log(f"error al lanzar: {str(exc)[:120]}")
+            return False
     try:
         out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
                              capture_output=True, text=True, timeout=60)
@@ -297,7 +346,8 @@ def hold_awake() -> bool:
         return bool(ctypes.windll.kernel32.SetThreadExecutionState(
             ES_CONTINUOUS | ES_SYSTEM_REQUIRED))
     except Exception:
-        return False
+        # En Linux no hay suspensión del equipo que bloquear: el contenedor corre.
+        return os.name != "nt"
 
 
 def main() -> int:
@@ -315,6 +365,7 @@ def main() -> int:
         f"equipo despierto: {hold_awake()}")
     last_launch = 0.0
     warned = ""
+    hung = 0
     while True:
         age, pid = heartbeat()
         alive = pid_alive(pid)
@@ -327,7 +378,19 @@ def main() -> int:
                 log(f"sin latido ({age:.0f}s); relanzamiento reciente, espero")
         else:
             if age > args.stale:
-                log(f"aviso: latido de {age:.0f}s pero pid {pid} sigue vivo (¿bucle colgado?)")
+                hung += 1
+                log(f"aviso: latido de {age:.0f}s pero pid {pid} sigue vivo (¿bucle colgado? aviso {hung})")
+                # Vivo pero mudo: no esperar eternamente. A los 3 avisos (~3 min)
+                # y con un latido de 4x el umbral, se mata y se relanza.
+                if hung >= 3 and age > args.stale * 4:
+                    log(f"bucle colgado {age:.0f}s con pid {pid} vivo → lo mato y relanzo")
+                    kill_pid(pid)
+                    ok = launch()
+                    last_launch = time.time()
+                    hung = 0
+                    log(f"relanzado tras colgado {ok}")
+            else:
+                hung = 0
         u = unprotected()
         if u and u != warned:
             log(f"ALERTA posición sin protección en el exchange: {u}")
