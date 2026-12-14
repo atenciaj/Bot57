@@ -337,8 +337,13 @@ def sweep_orphans(st: dict) -> None:
     except Exception as exc:
         print("sweep cancelado: no se pudo leer posiciones:", str(exc)[:120])
         return
-    known = {str(p.get("symbol") or "") for p in (st.get("positions") or {}).values()}
-    huerfanas = [x for x in live_pos if x.get("symbol") not in known]
+    # La clave es (símbolo, lado): en hedge mode un LONG conocido y un SHORT
+    # desconocido del mismo par son dos posiciones distintas, y comparar solo el
+    # símbolo dejaba barrer el stop del SHORT.
+    known = {(str(p.get("symbol") or ""), str(p.get("side") or nm))
+             for nm, p in (st.get("positions") or {}).items()}
+    huerfanas = [x for x in live_pos
+                 if (x.get("symbol"), x.get("positionSide")) not in known]
     if huerfanas:
         print("sweep cancelado:", len(huerfanas), "posición(es) en el exchange que el estado no conoce:",
               [(x.get("symbol"), x.get("positionSide"), x.get("positionAmt")) for x in huerfanas])
@@ -480,6 +485,14 @@ def can_open_live(st: dict, sig: dict, c: dict) -> tuple[bool, str]:
     return ok, why
 
 
+class StateCorrupt(RuntimeError):
+    """`live.json` existe pero no se puede leer como estado.
+
+    Es una excepción normal, no `SystemExit`: el vigía (`watch57`) la captura y
+    pone stops de emergencia en vez de morirse con el bucle.
+    """
+
+
 def load_state() -> dict:
     if STATE.exists():
         try:
@@ -489,15 +502,11 @@ def load_state() -> dict:
         except Exception as exc:
             # Estado ilegible NO es estado vacío: con {} el barrido de huérfanos
             # cancelaría los stops reales y el bot olvidaría las posiciones
-            # abiertas. Se aparta el fichero y se para: la decisión es del humano.
-            bad = STATE.with_name(f"live.corrupt.{int(time.time())}.json")
-            try:
-                STATE.replace(bad)
-            except Exception:
-                bad = STATE
-            raise SystemExit(
-                f"live.json ilegible ({exc}); apartado en {bad.name}. "
-                "Reconciliar con --check antes de relanzar.")
+            # abiertas. El fichero NO se mueve: es la única prueba de qué había,
+            # y el vigía lo necesita para reconciliar.
+            raise StateCorrupt(
+                f"live.json ilegible ({exc}); {STATE.name} se deja intacto. "
+                "Reconciliar con --check antes de relanzar.") from exc
     else:
         st = {}
     st.setdefault("positions", {})
@@ -527,6 +536,11 @@ def check() -> int:
         if not mode():
             print("Para activar hedge SOLO en esta cuenta separada: python testnet57.py --enable-hedge")
         return 0
+    except StateCorrupt as exc:
+        # Estado ilegible: no es un error de red. Hay que reconciliar a mano.
+        print("ESTADO ILEGIBLE:", exc)
+        print("live.json NO se ha tocado. Reconciliar posiciones en el exchange antes de relanzar.")
+        return 3
     except SystemExit as exc:
         print(str(exc))
         return 2
@@ -809,13 +823,31 @@ def _promote(st: dict, name: str, o: dict | None = None) -> bool:
         _protect(name, p, pos, f, fill_ts)
     except Exception as exc:
         print("fill sin stop/tp, cerrando:", exc)
-        alert(f"FILL SIN STOP en {name}: cierro a mercado ({str(exc)[:80]})", level="incidente")
-        _drop_protection(p)
+        if not p.get("no_stop_alerted"):
+            alert(f"FILL SIN STOP en {name}: cierro a mercado ({str(exc)[:80]})", level="incidente")
+            p["no_stop_alerted"] = True
+        qty = abs(float(pos["positionAmt"]))
+        # Solo se suelta de `pending` si el cierre se confirma. Con el `except: pass`
+        # de antes, un cierre fallido se olvidaba: la posición seguía abierta, sin
+        # stop y sin fila de ledger, y el barrido ya no la veía como propia.
+        o = None
         try:
-            _close(p["symbol"], name, abs(float(pos["positionAmt"])), f)
-        except Exception:
-            pass
-        st["pending"].pop(name, None)
+            o = _close(p["symbol"], name, qty, f)
+        except Exception as exc2:
+            print(f"POSICIÓN SIN STOP {name} ({qty:g}): el cierre de emergencia falló:", str(exc2)[:160])
+        if o:
+            st["pending"].pop(name, None)
+            try:
+                _record(st, name, p, float(o.get("avgPrice") or 0) or float(p.get("entry") or 0),
+                        qty, "fill_sin_stop", o)
+            except Exception as exc3:
+                print("no se pudo anotar el cierre sin stop:", str(exc3)[:120])
+        else:
+            print(f"POSICIÓN SIN STOP {name}: queda en pending y se reintenta el próximo ciclo")
+            if not p.get("no_stop_retry_alert"):
+                alert(f"POSICIÓN SIN STOP en {name}: el cierre falló, reintento en el próximo ciclo",
+                      level="incidente")
+                p["no_stop_retry_alert"] = True
         return False
     st["pending"].pop(name, None)
     st["positions"][name] = p
@@ -857,16 +889,54 @@ def _retire_filled(st: dict, name: str, p: dict, o: dict) -> bool:
 
 
 def _cancel_pending(st: dict, name: str, reason: str) -> bool:
+    """Cancela un límite en reposo y solo lo olvida si no pudo llenarse.
+
+    Un error al cancelar NO es una cancelación: `-2011` puede significar que la
+    orden ya se llenó (y olvidarla deja la posición sin stop) y un timeout deja
+    la orden viva. Ante cualquier error se consulta la orden: con ejecución se
+    devuelve `False` para que `manage()` la promueva, y si no se puede saber, se
+    reintenta el ciclo siguiente.
+
+    Una cancelación con éxito tampoco basta: `DELETE /order` devuelve la orden
+    cancelada y puede traer `executedQty > 0` (llenado parcial justo antes de
+    cancelar). Manda el `executedQty`, no el estado: con ejecución se devuelve
+    `False` y `manage()` la promueve con su stop.
+    """
     p = st.get("pending", {}).get(name)
     if not p:
         return False
     try:
-        signed("DELETE", "/fapi/v1/order", {"symbol": p["symbol"], "orderId": p["order_id"]})
+        r = signed("DELETE", "/fapi/v1/order", {"symbol": p["symbol"], "orderId": p["order_id"]})
     except Exception as exc:
         msg = str(exc)
-        if "-2011" not in msg:
-            print(f"RECALC aviso cancel {name}: {msg[:120]}")
+        try:
+            o = order(p["symbol"], p["order_id"])
+        except Exception as exc2:
+            print(f"RECALC cancel {name}: no se pudo confirmar ({msg[:80]} / {str(exc2)[:80]}); se reintenta")
             return False
+        if float(o.get("executedQty") or 0) > 0:
+            print(f"RECALC {name}: {o.get('executedQty')} ejecutado al cancelar; no se olvida")
+            return False
+        if (o.get("status") or "NEW") == "NEW":
+            print(f"RECALC aviso cancel {name}: sigue viva ({msg[:80]})")
+            return False
+        print(f"RECALC {reason} {name}: ya no estaba viva ({o.get('status')})")
+        st["pending"].pop(name, None)
+        return True
+    # Cancelada: manda la cantidad ejecutada, no el status. Un CANCELED con
+    # executedQty > 0 es una posición abierta y sin stop si se olvida aquí.
+    q = None
+    if isinstance(r, dict) and "executedQty" in r:
+        q = float(r.get("executedQty") or 0)
+    else:
+        try:
+            q = float(order(p["symbol"], p["order_id"]).get("executedQty") or 0)
+        except Exception as exc:
+            print(f"RECALC {reason} {name}: cancelada sin executedQty legible ({str(exc)[:80]})")
+            q = 0.0
+    if q and q > 0:
+        print(f"RECALC {reason} {name}: CANCELED con {q:g} ejecutado; no se olvida, manage() la promueve")
+        return False
     st["pending"].pop(name, None)
     print(f"RECALC {reason} {name} entry={p.get('entry')} id={p.get('order_id')}")
     return True
@@ -911,6 +981,13 @@ def recalc_pending(st: dict, snap: dict, ks: list[list], c: dict) -> list[dict]:
 
 
 def manage() -> None:
+    """Un ciclo de gestión de pendientes y posiciones.
+
+    El estado se guarda en `finally`: si el ciclo muere a la mitad (red, dato
+    inesperado), lo ya anotado en el ledger no puede quedarse sin su reflejo en
+    `live.json`, o la pasada siguiente concilia el mismo cierre otra vez y
+    duplica la fila.
+    """
     st = load_state()
     if not mode():
         print("HEDGE OFF: no se gestiona")
@@ -919,170 +996,226 @@ def manage() -> None:
     c = bot57.cfg()
     timeout_ms = int(c.get("limit_timeout_minutes", 30)) * 60_000
     now = int(time.time() * 1000)
-    for name, p in list(st["pending"].items()):
-        try:
-            o = order(p["symbol"], p["order_id"])
-        except Exception as exc:
-            print("pending query:", name, str(exc)[:120])
-            continue
-        status = o.get("status")
-        if status == "FILLED":
-            if not _promote(st, name, o) and not position(name, p["symbol"]):
-                changed = _retire_filled(st, name, p, o) or changed
-        elif status == "PARTIALLY_FILLED" and float(o.get("executedQty") or 0) > 0:
-            # Si entró parcial, se cancela el resto y se protege lo ejecutado.
+    try:
+        for name, p in list(st["pending"].items()):
             try:
-                signed("DELETE", "/fapi/v1/order", {"symbol": p["symbol"], "orderId": p["order_id"]})
-            except Exception:
-                pass
-            if _promote(st, name, o):
-                changed = True
-            elif not position(name, p["symbol"]):
-                changed = _retire_filled(st, name, p, o) or changed
-        elif status in ("CANCELED", "EXPIRED", "REJECTED"):
-            st["pending"].pop(name, None)
-            changed = True
-        elif now - int(p.get("expires_ts") or (int(p.get("created_ts") or now) + timeout_ms)) > 0:
-            try:
-                signed("DELETE", "/fapi/v1/order", {"symbol": p["symbol"], "orderId": p["order_id"]})
+                o = order(p["symbol"], p["order_id"])
             except Exception as exc:
-                print("cancel limit:", str(exc)[:120])
-            # Tras el intento manda el estado real: una cancelación fallida no
-            # autoriza a olvidar la orden, que puede llenarse y quedarse sin
-            # stop porque ya salió de `pending`.
-            try:
-                o2 = order(p["symbol"], p["order_id"])
-            except Exception as exc:
-                print(f"LIMIT {name}: estado desconocido tras cancelar, se reintenta:", str(exc)[:120])
+                print("pending query:", name, str(exc)[:120])
                 continue
-            status2 = o2.get("status") or status
-            if status2 in ("FILLED", "PARTIALLY_FILLED") and float(o2.get("executedQty") or 0) > 0:
-                if _promote(st, name, o2):
+            status = o.get("status")
+            if status == "FILLED":
+                if not _promote(st, name, o) and not position(name, p["symbol"]):
+                    changed = _retire_filled(st, name, p, o) or changed
+            elif status == "PARTIALLY_FILLED" and float(o.get("executedQty") or 0) > 0:
+                # Si entró parcial, se cancela el resto y se protege lo ejecutado.
+                try:
+                    signed("DELETE", "/fapi/v1/order", {"symbol": p["symbol"], "orderId": p["order_id"]})
+                except Exception:
+                    pass
+                if _promote(st, name, o):
                     changed = True
                 elif not position(name, p["symbol"]):
-                    changed = _retire_filled(st, name, p, o2) or changed
+                    changed = _retire_filled(st, name, p, o) or changed
+            elif status in ("CANCELED", "EXPIRED", "REJECTED"):
+                if float(o.get("executedQty") or 0) > 0:
+                    # Un límite puede morir DESPUÉS de llenar en parte: manda el
+                    # executedQty, no el estado. Soltarlo aquí deja la posición
+                    # abierta y sin stop.
+                    if _promote(st, name, o):
+                        changed = True
+                    elif not position(name, p["symbol"]):
+                        changed = _retire_filled(st, name, p, o) or changed
+                    else:
+                        print(f"LIMIT {name} {status} con {o.get('executedQty')} ejecutado "
+                              "y sin promover; se reintenta")
                 else:
-                    print(f"LIMIT {name} con ejecución y sin promover; se reintenta")
-            elif status2 == "NEW":
-                print(f"LIMIT {name} sigue viva tras intentar cancelarla; se reintenta")
-            else:
-                st["pending"].pop(name, None)
-                changed = True
-                print(f"LIMIT {name} cancelada por timeout")
-    for name, p in list(st["positions"].items()):
-        pos = position(name, p["symbol"])
-        if not pos:
-            # La posición la cerró el exchange (stop/TP disparado). Las órdenes
-            # propias que quedaron vivas se cancelan aquí: si sobreviven, cuando
-            # se abra la siguiente posición del mismo lado la cerrarán a un
-            # precio que no le corresponde.
-            _drop_protection(p)
-            if _record_external(st, name, p):
-                st["positions"].pop(name, None)
-                changed = True
-            else:
-                # Sin fills no hay fila en el ledger: se reintenta; a la tercera
-                # se suelta con aviso para que el bot no quede bloqueado.
-                p["reconcile_tries"] = int(p.get("reconcile_tries") or 0) + 1
-                changed = True
-                if p["reconcile_tries"] >= 3:
-                    print(f"POSICION {name} cerrada y sin fills; se suelta sin registrar")
-                    st["positions"].pop(name, None)
-                else:
-                    print(f"POSICION {name} cerrada; sin fills para conciliar (intento {p['reconcile_tries']})")
-            continue
-        px = mark(p["symbol"])
-        side = 1 if name == "LONG" else -1
-        f = filters(p["symbol"])
-        # Si el exchange perdió la condicional, se repone. Si no se pudo saber
-        # (timeout / 5xx), no se toca nada este ciclo: reponer a ciegas deja dos
-        # stops vivos y cerrar a mercado liquida una posición bien protegida.
-        stop_state = algo_state(p.get("stop_id"))
-        stop_hit = (side == 1 and px <= p["stop"]) or (side == -1 and px >= p["stop"])
-        if stop_state == "unknown" and not stop_hit:
-            print(f"STOP estado desconocido {name}; se reintenta el siguiente ciclo")
-            continue
-        if stop_state == "gone":
-            try:
-                stop_place(name, p, f, abs(float(pos["positionAmt"])), float(p["stop"]), c)
-                print(f"STOP repuesto {name} {p['stop_id']}")
-            except Exception as exc:
-                print("stop perdido y no se pudo reponer:", exc)
-                _drop_protection(p)
+                    st["pending"].pop(name, None)
+                    changed = True
+            elif now - int(p.get("expires_ts") or (int(p.get("created_ts") or now) + timeout_ms)) > 0:
                 try:
-                    _close(p["symbol"], name, abs(float(pos["positionAmt"])), f)
-                except Exception:
-                    pass
+                    signed("DELETE", "/fapi/v1/order", {"symbol": p["symbol"], "orderId": p["order_id"]})
+                except Exception as exc:
+                    print("cancel limit:", str(exc)[:120])
+                # Tras el intento manda el estado real: una cancelación fallida no
+                # autoriza a olvidar la orden, que puede llenarse y quedarse sin
+                # stop porque ya salió de `pending`.
+                try:
+                    o2 = order(p["symbol"], p["order_id"])
+                except Exception as exc:
+                    print(f"LIMIT {name}: estado desconocido tras cancelar, se reintenta:", str(exc)[:120])
+                    continue
+                status2 = o2.get("status") or status
+                qty2 = float(o2.get("executedQty") or 0)
+                if qty2 > 0:
+                    # CANCELED con executedQty > 0 es una posición abierta.
+                    if _promote(st, name, o2):
+                        changed = True
+                    elif not position(name, p["symbol"]):
+                        changed = _retire_filled(st, name, p, o2) or changed
+                    else:
+                        print(f"LIMIT {name} con {qty2} ejecutado y sin promover; se reintenta")
+                elif status2 == "NEW":
+                    print(f"LIMIT {name} sigue viva tras intentar cancelarla; se reintenta")
+                else:
+                    st["pending"].pop(name, None)
+                    changed = True
+                    print(f"LIMIT {name} cancelada por timeout")
+        for name, p in list(st["positions"].items()):
+            pos = position(name, p["symbol"])
+            if not pos:
+                # La posición la cerró el exchange (stop/TP disparado). Las órdenes
+                # propias que quedaron vivas se cancelan aquí: si sobreviven, cuando
+                # se abra la siguiente posición del mismo lado la cerrarán a un
+                # precio que no le corresponde.
+                _drop_protection(p)
+                if _record_external(st, name, p):
+                    st["positions"].pop(name, None)
+                    changed = True
+                else:
+                    # Sin fills no hay fila en el ledger: se reintenta; a la tercera
+                    # se suelta con aviso para que el bot no quede bloqueado.
+                    p["reconcile_tries"] = int(p.get("reconcile_tries") or 0) + 1
+                    changed = True
+                    if p["reconcile_tries"] >= 3:
+                        print(f"POSICION {name} cerrada y sin fills; se suelta sin registrar")
+                        st["positions"].pop(name, None)
+                    else:
+                        print(f"POSICION {name} cerrada; sin fills para conciliar (intento {p['reconcile_tries']})")
+                continue
+            px = mark(p["symbol"])
+            side = 1 if name == "LONG" else -1
+            f = filters(p["symbol"])
+            # Si el exchange perdió la condicional, se repone. Si no se pudo saber
+            # (timeout / 5xx), no se toca nada este ciclo: reponer a ciegas deja dos
+            # stops vivos y cerrar a mercado liquida una posición bien protegida.
+            stop_state = algo_state(p.get("stop_id"))
+            stop_hit = (side == 1 and px <= p["stop"]) or (side == -1 and px >= p["stop"])
+            if stop_state == "unknown" and not stop_hit:
+                print(f"STOP estado desconocido {name}; se reintenta el siguiente ciclo")
+                continue
+            if stop_state == "gone":
+                try:
+                    stop_place(name, p, f, abs(float(pos["positionAmt"])), float(p["stop"]), c)
+                    print(f"STOP repuesto {name} {p['stop_id']}")
+                except Exception as exc:
+                    print("stop perdido y no se pudo reponer:", exc)
+                    # Sin stop, la posición no se deja abierta: se cierra a mercado.
+                    # Solo se suelta si el cierre se confirma y se registra.
+                    try:
+                        amt1 = abs(float(pos["positionAmt"]))
+                        o1 = _close(p["symbol"], name, amt1, f)
+                    except Exception as exc2:
+                        print(f"SIN STOP {name}: el cierre también falló; se reintenta:",
+                              str(exc2)[:120])
+                        continue
+                    tp_cancel(p)
+                    _record(st, name, p, px, amt1, "sin_stop", o1)
+                    st["positions"].pop(name, None)
+                    changed = True
+                    continue
+            if str(c.get("tp_mode", "limit")).lower() == "limit" and p.get("tp_id") and not p.get("tp_order_id"):
+                algo_cancel(p.get("tp_id"))      # migra el TP condicional a límite en reposo
+                p.pop("tp_id", None)
+                changed = True
+            tp_state_now = tp_state(p)
+            if tp_state_now == "gone":
+                try:
+                    tp_place(name, p, f, abs(float(pos["positionAmt"])), c)
+                    print(f"TP repuesto {name} {p.get('tp_order_id') or p.get('tp_id')} ({c.get('tp_mode')})")
+                    changed = True
+                except Exception as exc:
+                    print("TP perdido; queda el stop:", exc)
+            if stop_hit:
+                amt = abs(float(pos["positionAmt"]))
+                try:
+                    # Se cierra ANTES de cancelar: si el cierre falla, el stop del
+                    # exchange sigue siendo la red. Cancelarlo primero deja la
+                    # posición desnuda justo cuando algo va mal.
+                    o = _close(p["symbol"], name, amt, f)
+                except Exception as exc:
+                    print(f"CIERRE {name} por stop falló; el stop sigue vivo:", str(exc)[:120])
+                    continue
+                tp_cancel(p)                     # que no quede un límite vivo sin posición
+                algo_cancel(p.get("stop_id"))    # ya cerramos nosotros
+                p.pop("stop_id", None)
+                _record(st, name, p, px, amt, "stop", o)
                 st["positions"].pop(name, None)
                 changed = True
                 continue
-        if str(c.get("tp_mode", "limit")).lower() == "limit" and p.get("tp_id") and not p.get("tp_order_id"):
-            algo_cancel(p.get("tp_id"))      # migra el TP condicional a límite en reposo
-            p.pop("tp_id", None)
-            changed = True
-        tp_state_now = tp_state(p)
-        if tp_state_now == "gone":
-            try:
-                tp_place(name, p, f, abs(float(pos["positionAmt"])), c)
-                print(f"TP repuesto {name} {p.get('tp_order_id') or p.get('tp_id')} ({c.get('tp_mode')})")
-                changed = True
-            except Exception as exc:
-                print("TP perdido; queda el stop:", exc)
-        if stop_hit:
-            amt = abs(float(pos["positionAmt"]))
-            tp_cancel(p)                     # que no quede un límite vivo sin posición
-            algo_cancel(p.get("stop_id"))    # ni el condicional, ya lo cerramos nosotros
-            p.pop("stop_id", None)
-            o = _close(p["symbol"], name, amt, f)
-            _record(st, name, p, px, amt, "stop", o)
-            st["positions"].pop(name, None)
-            changed = True
-            continue
-        # Cerrando por software solo si el TP del exchange ya no existe (red de seguridad).
-        if tp_state_now == "gone" and ((side == 1 and px >= p["target"])
-                                       or (side == -1 and px <= p["target"])):
-            amt = abs(float(pos["positionAmt"]))
-            tp_cancel(p)
-            algo_cancel(p.get("stop_id"))
-            p.pop("stop_id", None)
-            o = _close(p["symbol"], name, amt, f)
-            _record(st, name, p, px, amt, "target", o)
-            st["positions"].pop(name, None)
-            changed = True
-            continue
-
-        # Parcial a `partial_at_r` según `partial_pct` de la config (0 = sin parcial).
-        # Este bloque es la única implementación que corre en vivo: si no lee la
-        # config, cambiar `partial_pct` en config.json no tiene ningún efecto.
-        amt = abs(float(pos["positionAmt"]))
-        part = _partial_qty(p, c, side, px, amt, f)
-        if part:
-            try:
-                o = _close(p["symbol"], name, part, f)
-                _record(st, name, p, px, part, "parcial", o)
-                time.sleep(0.5)
-                remain = abs(float(position(name, p["symbol"])["positionAmt"]))
-                algo_cancel(p.get("stop_id"))
-                tp_cancel(p)
-                p.update({"qty": remain, "stop": float(p["entry"]), "partial": True,
-                          "partial_qty": part})
-                stop_place(name, p, f, remain, float(p["entry"]), c)
-                tp_place(name, p, f, remain, c)
-                print(f"PARCIAL {name} {part} a {px:.2f}; stop BE {p['stop']:.2f}")
-                changed = True
-            except Exception as exc:
-                print("partial error:", exc)
-                # Si falló la reposición, no dejamos la posición sin stop.
+            # Cerrando por software solo si el TP del exchange ya no existe (red de seguridad).
+            if tp_state_now == "gone" and ((side == 1 and px >= p["target"])
+                                           or (side == -1 and px <= p["target"])):
+                amt = abs(float(pos["positionAmt"]))
                 try:
-                    algo_cancel(p.get("stop_id"))
-                    tp_cancel(p)
-                    _close(p["symbol"], name, abs(float(position(name, p["symbol"])["positionAmt"])), f)
-                except Exception:
-                    pass
+                    o = _close(p["symbol"], name, amt, f)
+                except Exception as exc:
+                    print(f"CIERRE {name} por objetivo falló; el stop sigue vivo:", str(exc)[:120])
+                    continue
+                tp_cancel(p)
+                algo_cancel(p.get("stop_id"))
+                p.pop("stop_id", None)
+                _record(st, name, p, px, amt, "target", o)
                 st["positions"].pop(name, None)
                 changed = True
-    if changed:
-        save_state(st)
+                continue
+
+            # Parcial a `partial_at_r` según `partial_pct` de la config (0 = sin parcial).
+            # Este bloque es la única implementación que corre en vivo: si no lee la
+            # config, cambiar `partial_pct` en config.json no tiene ningún efecto.
+            amt = abs(float(pos["positionAmt"]))
+            part = _partial_qty(p, c, side, px, amt, f)
+            if part:
+                try:
+                    o = _close(p["symbol"], name, part, f)
+                    _record(st, name, p, px, part, "parcial", o)
+                    time.sleep(0.5)
+                    remain = abs(float(position(name, p["symbol"])["positionAmt"]))
+                    algo_cancel(p.get("stop_id"))
+                    tp_cancel(p)
+                    p.update({"qty": remain, "stop": float(p["entry"]), "partial": True,
+                              "partial_qty": part})
+                    stop_place(name, p, f, remain, float(p["entry"]), c)
+                    tp_place(name, p, f, remain, c)
+                    print(f"PARCIAL {name} {part} a {px:.2f}; stop BE {p['stop']:.2f}")
+                    changed = True
+                except Exception as exc:
+                    print("partial error:", exc)
+                    # El parcial cerró algo pero no se pudo reponer la protección.
+                    # Se cierra el resto ANTES de tocar las órdenes: si el cierre
+                    # falla, el stop viejo sigue protegiendo la posición. Y no se
+                    # suelta del estado sin cierre confirmado ni fila de ledger.
+                    try:
+                        amt2 = abs(float(position(name, p["symbol"])["positionAmt"]))
+                        o2 = _close(p["symbol"], name, amt2, f)
+                    except Exception as exc2:
+                        print(f"PARCIAL {name}: el cierre de emergencia falló; la posición "
+                              f"sigue con su stop:", str(exc2)[:120])
+                        changed = True
+                        continue
+                    algo_cancel(p.get("stop_id"))
+                    tp_cancel(p)
+                    _record(st, name, p, px, amt2, "parcial_fallo", o2)
+                    st["positions"].pop(name, None)
+                    changed = True
+                    continue
+    finally:
+        # Guardar aquí y no al final del cuerpo: un ciclo interrumpido no puede
+        # dejar el ledger por delante del estado.
+        if changed:
+            try:
+                save_state(st)
+            except Exception as exc:
+                print("save_state:", str(exc)[:120])
+
+
+def _pos_amt(name: str, symbol: str) -> float:
+    """Cantidad viva de una posición; 0 si no existe o no se puede leer."""
+    try:
+        row = position(name, symbol) or {}
+        return abs(float(row.get("positionAmt") or 0))
+    except Exception:
+        return 0.0
 
 
 def _partial_qty(p: dict, c: dict, side: int, px: float, amt: float, f: dict) -> float:
@@ -1178,10 +1311,12 @@ def _run_manual(cmd: dict, c: dict) -> dict:
             "symbol": symbol, "side": side_name, "entry": px, "qty": amt,
             "stop": None, "target": None, "risk_usd": 0,
             "opened_ts": int(time.time() * 1000)}
+        # Cerrar PRIMERO: si el cierre falla, el stop sigue protegiendo la posición.
+        # Cancelar antes dejaba abierta una posición desnuda cuando el MARKET no salía.
+        o = _close(symbol, side_name, amt, f)
         if p.get("stop_id") or p.get("tp_id") or p.get("tp_order_id"):
             _drop_protection(p)          # que no quede un stop vivo sin posición
         tp_cancel(p)
-        o = _close(symbol, side_name, amt, f)
         _record(st, side_name, p, px, amt, "manual", o)
         st.get("positions", {}).pop(side_name, None)
         save_state(st)
@@ -1255,14 +1390,27 @@ def _run_manual(cmd: dict, c: dict) -> dict:
                                f"entrada {entry} · tp {p['target']}")
     except Exception as exc:
         print("manual sin protección, cerrando:", str(exc)[:160])
-        _drop_protection(p)
+        qty = abs(float(pos["positionAmt"]))
+        o = None
         try:
-            _close(symbol, side_name, abs(float(pos["positionAmt"])), f)
-        except Exception:
-            pass
+            o = _close(symbol, side_name, qty, f)
+        except Exception as exc2:
+            print(f"MANUAL {side_name}: el cierre de emergencia falló:", str(exc2)[:160])
         st = load_state()
-        st.get("positions", {}).pop(side_name, None)
+        if o:
+            _record(st, side_name, p, float(o.get("avgPrice") or 0) or entry, qty,
+                    "manual_sin_stop", o)
+            st.get("positions", {}).pop(side_name, None)
+        else:
+            # La posición sigue abierta y sin stop: no se puede olvidar. Se deja en
+            # el estado para que manage() la vea y el vigía le ponga protección.
+            st.setdefault("positions", {})[side_name] = p
+            alert(f"POSICIÓN SIN STOP {side_name} tras apertura manual: cierre fallido",
+                  level="incidente")
         save_state(st)
+        if not o:
+            raise RuntimeError(f"entrada sin stop y el cierre falló ({str(exc)[:100]}); "
+                               f"la posición sigue abierta y sin protección")
         raise RuntimeError(f"entrada sin stop: cerrada a mercado ({str(exc)[:120]})")
     st = load_state()
     st.setdefault("positions", {})[side_name] = p
@@ -1328,21 +1476,27 @@ def reset_entries() -> int:
             print(f"RESET aviso límite {name}: {exc}")
         st["pending"].pop(name, None)
     for name, p in list(st.get("positions", {}).items()):
-        algo_cancel(p.get("stop_id"))
-        tp_cancel(p)
         pos = position(name, p.get("symbol", symbol))
         if not pos:
+            algo_cancel(p.get("stop_id"))
+            tp_cancel(p)
             st["positions"].pop(name, None)
             continue
         qty = abs(float(pos.get("positionAmt") or 0))
         if qty <= 0:
+            algo_cancel(p.get("stop_id"))
+            tp_cancel(p)
             st["positions"].pop(name, None)
             continue
         try:
+            # Cerrar antes de cancelar: si el MARKET falla, el stop sigue ahí y la
+            # posición no se queda sin protección por un reset.
             o = _close(p.get("symbol", symbol), name, qty, f)
             px = float(o.get("avgPrice") or 0)
             if px <= 0:
                 px = float(mark(p.get("symbol", symbol)) or p.get("entry") or 0)
+            algo_cancel(p.get("stop_id"))
+            tp_cancel(p)
             _record(st, name, p, px, qty, "reset", o)
             st["positions"].pop(name, None)
             print(f"RESET posición cerrada {name} {qty} a {px}")
@@ -1399,12 +1553,21 @@ def main() -> int:
     if not mode():
         print("La cuenta NO está en hedge mode. No se envían órdenes.")
         return 2
+    # Estado ilegible = no se arranca: el bucle no podría gestionar nada, cada
+    # pasada fallaría y el barrido no debe ejecutarse a ciegas. El vigía pone el
+    # stop de emergencia y el fichero se queda donde está, como prueba.
+    try:
+        st0 = load_state()
+    except StateCorrupt as exc:
+        print("NO ARRANCA:", exc)
+        print("Reconciliar con --check. live.json se deja intacto.")
+        return 3
     PIDFILE.parent.mkdir(parents=True, exist_ok=True)
     PIDFILE.write_text(str(os.getpid()), encoding="utf-8")
     print(f"ARRANQUE pid={os.getpid()} tp_mode={c.get('tp_mode')} "
           f"tp_working={c.get('tp_working_type')} stop_working={c.get('stop_working_type')}")
     try:
-        sweep_orphans(load_state())
+        sweep_orphans(st0)
     except Exception as exc:
         print("sweep aviso:", str(exc)[:150])
     heartbeat(extra={"tp_mode": c.get("tp_mode")})

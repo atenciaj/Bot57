@@ -61,8 +61,34 @@ def heartbeat() -> tuple[float, int]:
         return 1e9, 0
 
 
+def _estado_legible() -> tuple[bool, str]:
+    """¿Se puede leer `state/live.json`? Devuelve (ok, motivo).
+
+    Se comprueba parseando el JSON a mano y no importando `testnet57`: si ese
+    import fallara por otra causa (una dependencia del repo ausente), el vigía
+    tiene que seguir relanzando el bot, no quedarse quieto.
+    """
+    path = ROOT / "state" / "live.json"
+    try:
+        if not path.exists():
+            return True, ""
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False, "live.json no contiene un objeto"
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)[:160]
+
+
 def launch() -> bool:
     """Lanza el bot desprendido del árbol de este proceso (vía WMI)."""
+    ok, why = _estado_legible()
+    if not ok:
+        # Relanzar con live.json ilegible es un bucle de arranques muertos: el
+        # bot sale con código 3 en cada intento. Se avisa y se deja el fichero
+        # donde está; la protección la pone protect() con plan de emergencia.
+        log(f"NO relanzo: live.json ilegible ({why})")
+        return False
     cmd = f'wscript.exe "{VBS}"'
     ps = ("Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
           f"-Arguments @{{CommandLine='{cmd}'}} | Select-Object -ExpandProperty ReturnValue")
@@ -171,7 +197,17 @@ def protect(dry: bool = False, force: bool = False) -> str:
     except Exception as exc:
         log(f"protector: no se pudieron leer las condicionales: {str(exc)[:120]}")
         return ""
-    st = t.load_state()
+    try:
+        st = t.load_state()
+        estado_ok = True
+    except Exception as exc:
+        # `live.json` ilegible no puede dejar al vigía de brazos cruzados: usa el
+        # plan de emergencia (max_stop_pct, TP a 2R) y NO escribe el estado, que
+        # es la única prueba de qué había antes del fallo.
+        st = {"positions": {}, "pending": {}}
+        estado_ok = False
+        log(f"protector: estado ilegible ({str(exc)[:140]}); plan de emergencia, "
+            "live.json se deja intacto")
     acts = []
     for row in pos:
         side = row.get("positionSide") or "BOTH"
@@ -239,7 +275,11 @@ def protect(dry: bool = False, force: bool = False) -> str:
             f"tp={p.get('tp_order_id') or p.get('tp_id')}")
         t.alert(f"protector puso stop a {side} en {stop:.2f} ({origen})", level="incidente")
     if acts and not dry:
-        t.save_state(st)
+        if estado_ok:
+            t.save_state(st)
+        else:
+            log("protector: no se guarda el estado (live.json ilegible); "
+                "las órdenes colocadas quedan visibles en el exchange")
     return "; ".join(acts)
 
 

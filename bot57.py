@@ -507,13 +507,17 @@ def align_to_venue(snap: dict, ks: list[list], c: dict) -> tuple[dict, list[list
 _SNAP_CACHE: dict = {"ts": 0.0, "key": "", "val": None}
 
 
-def snapshot(c: dict, ttl: float = 25.0, force: bool = False) -> tuple[dict, list[list]]:
+def snapshot(c: dict, ttl: float = 10.0, force: bool = False) -> tuple[dict, list[list]]:
     """Mapa 100x del par, memoizado `ttl` segundos.
 
     Un ciclo de 15 s pide el mapa 2-3 veces (entrada, manual, panel) y
     `liqmap.snapshot` descarga velas y open interest en cada llamada. El mapa
     no cambia dentro de la misma vela, así que se reutiliza; se devuelve copia
     para que nadie altere el objeto cacheado.
+
+    El TTL (10 s) es menor que el del ciclo (15 s) a propósito: con 25 s, un
+    ciclo sí y otro no decidían con un precio de hasta un ciclo de antigüedad,
+    que es justo lo que mide el filtro de proximidad al nivel.
     """
     key = "|".join(str(c.get(k)) for k in
                    ("symbol", "bucket_pct", "min_zone_score", "min_len"))

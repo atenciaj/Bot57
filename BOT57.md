@@ -715,9 +715,9 @@ Auditoría del camino en vivo, sin tocar parámetros. Siete fallos reales correg
 | 2 | al cerrar por stop o TP no se cancelaba la orden contraria | el stop que sobraba cerraba la **siguiente** posición del mismo lado | `algo_cancel`/`tp_cancel` antes de cerrar y `_drop_protection` al detectar cierre externo |
 | 3 | cualquier excepción al consultar el stop se leía como «orden perdida» | un corte de red reponía un stop duplicado o cerraba a mercado una posición protegida | `algo_state()`/`tp_state()` devuelven `live`/`gone`/`unknown`; con `unknown` se **reintenta** el ciclo, sin reponer ni liquidar |
 | 4 | la cancelación de un límite caducado se daba por hecha | si el DELETE fallaba o la orden ya estaba llena, salía de `pending` y podía llenarse **sin stop** | tras cancelar se **re-consulta la orden**; solo se retira de `pending` si el estado confirma cancelada |
-| 5 | `live.json` ilegible se leía como `{}` | al arrancar, el barrido de huérfanos cancelaba los **stops reales** | se aparta a `live.corrupt.<epoch>.json` y el proceso **aborta** con `SystemExit` pidiendo `--check` |
+| 5 | `live.json` ilegible se leía como `{}` | al arrancar, el barrido de huérfanos cancelaba los **stops reales** | `load_state()` lanza `StateCorrupt`, **deja el archivo en su sitio**; `--check` y el arranque salen con **código 3** sin tocar nada; el vigía detecta el estado roto, pone stops de emergencia y **no guarda** |
 | 6 | los cierres reconstruidos desde el exchange no descontaban la comisión | el PnL del ledger salía bruto y `reason` ponía «target» a cualquier cierre | `pnl = Σ realizedPnl − Σ commission`, columna `fee`, y `reason` se decide comparando con stop y target (`otro` si no encaja) |
-| 7 | `filters()` descargaba `exchangeInfo` (~1 MB, 800 símbolos) en cada uso; `snapshot()` no cacheaba | el ciclo gastaba segundos de red por vuelta | caché con TTL: `filters` 1.800 s, `snapshot` 25 s (con copia, para que nadie mute lo cacheado) |
+| 7 | `filters()` descargaba `exchangeInfo` (~1 MB, 800 símbolos) en cada uso; `snapshot()` no cacheaba | el ciclo gastaba segundos de red por vuelta | caché con TTL: `filters` 1.800 s, mapa **10 s** (con copia, para que nadie mute lo cacheado) |
 
 **Añadido a la guarda del barrido:** antes de cancelar nada, `sweep_orphans()` lee
 `/fapi/v2/positionRisk`; si hay posiciones en el exchange que el estado no conoce, o si
@@ -735,10 +735,10 @@ Un ciclo pedía el mapa 2–3 veces y los filtros hasta 5: de ~6 s de red a ~2 s
 ### Pruebas (todas en verde, 2026-12-14)
 
 ```
-python tests/test_manage57.py        # 30 comprobaciones nuevas: los 7 fallos
-python tests/test_manual57.py        # 29 OK
-python tests/test_reglas_2026_12_12.py   # FALLOS: ninguno
-python tests/test_protector_watch.py     # FALLOS: ninguno
+python tests/test_manage57.py             # 62 comprobaciones: los 13 fallos acumulados
+python tests/test_manual57.py             # todo OK
+python tests/test_reglas_2026_12_12.py    # FALLOS: ninguno
+python tests/test_protector_watch.py      # FALLOS: ninguno
 ```
 
 `test_manage57.py` usa un exchange simulado (`unittest.mock`) y un `state/` temporal: no
@@ -761,6 +761,65 @@ perdedor etiquetado «target»: con la corrección se anota `otro`. No hay ningu
 * **`liqmap` importado desde `../BOT56`**: el repo no arranca recién clonado.
 * **paper ≠ live**: `state/paper.json` corre otra estrategia (detect/barrido/rechazo), así
   que sus cifras no son comparables con las del live.
+
+## Segunda ronda de parches de riesgo (2026-12-14, madrugada)
+
+Casos que JAGA reprodujo con un exchange simulado y que la primera ronda **no** cubría.
+Todos corregidos en `testnet57.py` / `watch57.py` / `bot57.py`, cada uno con su aserción.
+
+| # | caso | qué pasaba | corrección |
+|---|---|---|---|
+| 8 | límite caducado con **llenado parcial** | se cancelaba, quedaba `CANCELED` con `executedQty > 0`, se borraba de `pending` y la posición quedaba **sin stop** | manda `executedQty`, no el `status`: si `q > 0` no se hace `pop` y `manage()` la promueve (pone stop) en el mismo ciclo |
+| 9 | `_cancel_pending` con **−2011** | el error puede significar «ya se llenó», pero la orden se olvidaba igual | el `except` del `DELETE` re-consulta la orden; si no se puede confirmar cancelada devuelve `False` y `manage()` decide con el estado real |
+| 10 | **stop por software** | el cierre cancelaba primero el stop: si el cierre fallaba, la posición quedaba desprotegida | orden invertida: `_close()` **primero**, `algo_cancel`/`tp_cancel` después, solo si el cierre devolvió `True`. Aplicado en los **tres** caminos: `manage()`, cierre manual del DESK (`_run_manual`) y `reset_entries()` |
+| 11 | falla reponer el stop **y** el cierre | el `except: pass` borraba la posición de `pending` sin anotarla: se perdía la fila del ledger | `pop` solo si `_close()` funcionó; si el cierre salió, `_record(reason="fill_sin_stop")`; si no, la posición **queda** en `pending` y se reintenta (también en la apertura manual sin stop) |
+| 12 | guarda de `sweep_orphans` | comparaba solo el símbolo: con un LONG conocido, canceló el stop de un **SHORT desconocido** | la guarda compara `(symbol, positionSide)`; un lado no inventariado bloquea el barrido |
+| 13 | `live.json` corrupto | `SystemExit` no lo captura `except Exception` → el **vigía moría**; y al apartar el archivo el siguiente arranque empezaba con estado vacío | `StateCorrupt` (excepción normal), archivo **intacto**, bot sale con código 3; el vigía valida el JSON por su cuenta, pone stops de emergencia y **no** reescribe `live.json` |
+| 14 | caché de `snapshot` con TTL 25 s y ciclo 15 s | en ciclos alternos se decidía con un precio de hasta 25 s | TTL **10 s** < ciclo: cada ciclo trae mapa fresco |
+| 15 | `save_state` solo al final de `manage()` | una excepción a mitad dejaba el estado viejo → filas de ledger duplicadas en la pasada siguiente | `save_state` dentro de `try/finally`: se guarda lo que haya avanzado, haya excepción o no |
+
+### Comandos y verificación de esta ronda
+
+```
+python tests/test_manage57.py             # 88 OK, 0 FALLOS  (exit 0)
+python tests/test_manual57.py             # todo OK
+python tests/test_reglas_2026_12_12.py    # FALLOS: ninguno
+python tests/test_protector_watch.py      # FALLOS: ninguno
+python testnet57.py --check               # claves presentes, hedge True, balance 5024.89011033, 0 pos / 0 límites
+```
+
+Dos medidas del test que conviene tener a mano: `snapshot ttl <= ciclo (10 s): 10.0` y
+`vigía con estado ilegible: NO sobrescribe live.json: []`.
+
+### El DESK apuntaba a una copia congelada
+
+`BOT_DESK_57/DESK/serve.py` resolvía `BOT57 = ../BOTS/BOT57`, una copia del 10–11 de
+diciembre. Con el bot vivo en `BOT-PROYECTO/BOT57` el panel decía **FLAT / pid null** y
+`hedge: false` (las claves se buscaban en `BOT_DESK_57/BOT/.env`, inexistente). Ahora
+resuelve al bot real y a `BOT-PROYECTO/BOT55/.env` si existen, con la copia como último
+recurso. Verificado: `alive true, pid 3076, hedge True, mark 47334.19`,
+`min_rr 2.0 / max_cost_r 0.25 / partial_pct 0.0`.
+
+### Tercera pasada: los parches que faltaban fuera de `manage()`
+
+Las pruebas de la segunda ronda parcheaban `_close` y `_record`, que es justo lo que
+ocultaba el defecto: el arreglo estaba en `manage()` y en la rama `parcial_fallo`, pero no
+en los demás caminos que cierran o sueltan posiciones. Revisados los cinco, cuatro estaban
+mal:
+
+| sitio | qué hacía | ahora |
+|---|---|---|
+| `_promote` (límite llenado sin stop) | `except Exception: pass` al cerrar y `pop` incondicional: un cierre fallido se olvidaba sin fila de ledger | `pop` solo si `_close` devolvió orden; si salió, `_record(fill_sin_stop)`; si no, sigue en `pending` con alerta y se reintenta |
+| `_run_manual` cierre del DESK | `_drop_protection` + `tp_cancel` **antes** de `_close`: si el MARKET fallaba, la posición quedaba desnuda | `_close` primero; stop y TP se cancelan solo con el cierre confirmado |
+| `_run_manual` apertura manual sin stop | `except: pass` al cerrar y `pop` incondicional del estado | si el cierre de emergencia falla, la posición **se queda** en `live.json` (para que `manage()` y el vigía la vean) y se lanza `RuntimeError` avisando de que sigue abierta |
+| `reset_entries` | `algo_cancel` + `tp_cancel` **antes** de `_close` | cerrar primero; las protecciones solo se cancelan si el cierre funcionó; si no, la posición y su stop se quedan y el error se acumula |
+
+Las pruebas nuevas (`tests/test_manage57.py`, 26 aserciones más) ejecutan el código **real**
+de `_promote`, `_run_manual` y `reset_entries` con un exchange simulado, en vez de doblar
+`_close`/`_record`; y cubren `manage()` de punta a punta con una orden `CANCELED` con
+`executedQty = 0.002` (sale de `pending`, se coloca **un** stop en 47424.0 y la posición
+queda con `stop_id`). Verificación de la cuenta tras la suite: `0 posiciones / 0 límites`
+— los tests no dejaron órdenes reales.
 
 
 
