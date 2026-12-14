@@ -58,6 +58,24 @@ ausencia de objetivo sintético.
 - `state/live.json` — posiciones, límites pendientes y estado live.
 - `state/testnet57.pid` — PID del loop live.
 - `docs/BOT57-OPERATIVA.md` — **documento operativo completo**: qué hace cada ciclo, órdenes, riesgo, redes de seguridad y estadísticas del backtest al final.
+- `liqmap.py` — mapa de pools de liquidación (solo stdlib). Vive **dentro** del repo desde el 2026-12-14; antes se importaba de `../BOT56` y un clon limpio no arrancaba.
+
+## Repositorio publicado
+
+`https://github.com/atenciaj/Bot57` (público, rama `main`, 124 ficheros, ~11 MB).
+Fuera del repo por `.gitignore`: `state/`, `backtest/data/` (133 MB de velas), `.env*`,
+`*.db`, `*.log`. Un clon limpio arranca sin dependencias externas; verificado el
+2026-12-14 clonando en un directorio temporal:
+
+```
+git clone https://github.com/atenciaj/Bot57.git && cd Bot57
+python liqmap.py --selftest               # selftest ok
+python tests/test_manage57.py             # todo OK
+python tests/test_manual57.py             # todo OK (omite el DESK si no está serve.py)
+python tests/test_reglas_2026_12_12.py    # FALLOS: ninguno
+python tests/test_protector_watch.py      # FALLOS: ninguno
+python testnet57.py --check               # sin .env avisa y sale sin tocar nada
+```
 
 ## Uso
 
