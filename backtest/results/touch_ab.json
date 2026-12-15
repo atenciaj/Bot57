@@ -1,0 +1,108 @@
+{
+ "toques": 95,
+ "fills": 12,
+ "host": "https://demo-fapi.binance.com",
+ "fees_r": 0.08,
+ "grupos": {
+  "todos": {
+   "n": 12,
+   "win_pct": 66.7,
+   "avg_r": 1.136,
+   "target": 5,
+   "stop": 4,
+   "timeout": 3
+  },
+  "hft_bajo": {
+   "n": 4,
+   "win_pct": 100.0,
+   "avg_r": 2.41,
+   "target": 2,
+   "timeout": 2
+  },
+  "hft_medio": {
+   "n": 4,
+   "win_pct": 75.0,
+   "avg_r": 1.385,
+   "target": 3,
+   "stop": 1
+  },
+  "hft_alto": {
+   "n": 4,
+   "win_pct": 25.0,
+   "avg_r": -0.387,
+   "timeout": 1,
+   "stop": 3
+  },
+  "estado_on": {
+   "n": 1,
+   "win_pct": 0.0,
+   "avg_r": -1.08,
+   "stop": 1
+  },
+  "estado_off": {
+   "n": 11,
+   "win_pct": 72.7,
+   "avg_r": 1.337,
+   "target": 5,
+   "stop": 3,
+   "timeout": 3
+  },
+  "buckets_altos": {
+   "n": 4,
+   "win_pct": 100.0,
+   "avg_r": 1.887,
+   "target": 1,
+   "timeout": 3
+  },
+  "buckets_bajos": {
+   "n": 8,
+   "win_pct": 50.0,
+   "avg_r": 0.76,
+   "target": 4,
+   "stop": 4
+  },
+  "score_alto": {
+   "n": 5,
+   "win_pct": 100.0,
+   "avg_r": 1.951,
+   "target": 2,
+   "timeout": 3
+  },
+  "score_bajo": {
+   "n": 7,
+   "win_pct": 42.9,
+   "avg_r": 0.553,
+   "target": 3,
+   "stop": 4
+  },
+  "dedup": {
+   "n": 6,
+   "win_pct": 83.3,
+   "avg_r": 1.794,
+   "target": 3,
+   "stop": 1,
+   "timeout": 2
+  },
+  "dedup_hft_bajo": {
+   "n": 2,
+   "win_pct": 100.0,
+   "avg_r": 2.859,
+   "target": 1,
+   "timeout": 1
+  },
+  "dedup_hft_medio": {
+   "n": 2,
+   "win_pct": 100.0,
+   "avg_r": 1.96,
+   "timeout": 1,
+   "target": 1
+  },
+  "dedup_hft_alto": {
+   "n": 2,
+   "win_pct": 50.0,
+   "avg_r": 0.563,
+   "target": 1,
+   "stop": 1
+  }
+ }
+}

@@ -59,6 +59,7 @@ ausencia de objetivo sintético.
 - `state/testnet57.pid` — PID del loop live.
 - `docs/BOT57-OPERATIVA.md` — **documento operativo completo**: qué hace cada ciclo, órdenes, riesgo, redes de seguridad y estadísticas del backtest al final.
 - `docs/BOT57-lecciones-mercado-2026-12-14.md` — análisis de las dos últimas operaciones (misma caída, una perdedora y una ganadora): estructura de mercado, MFE/MAE en R, deslizamiento del stop y reglas reutilizables.
+- `backtest/touch_ab.py` — A/B reproducible de los toques 100x registrados en `state/hft57_touches.csv` (fills simulados con velas de 1 m, HFT alto/bajo, calidad de zona).
 - `liqmap.py` — mapa de pools de liquidación (solo stdlib). Vive **dentro** del repo desde el 2026-12-14; antes se importaba de `../BOT56` y un clon limpio no arrancaba.
 
 ## Repositorio publicado
