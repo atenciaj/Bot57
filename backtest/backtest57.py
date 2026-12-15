@@ -213,6 +213,34 @@ class Mapa:
         return self.d["close"][i] * STEP ** GRID
 
 
+def squeeze_metrics(series: dict, band_pct: float = 3.0) -> dict:
+    """Combustible de liquidación 100x a cada lado del precio (imán de liquidez).
+
+    fuel_up   = suma de scores short_100 en (0, band_pct] arriba
+    fuel_dn   = suma de scores long_100  en [−band_pct, 0) abajo
+    ratio     = fuel_up / max(fuel_dn, 1)
+    peak_up_pct / peak_dn_pct = distancia % del primer pico con score >= 50
+    """
+    try:
+        up = series["short"][100]
+        dn = series["long"][100]
+    except Exception:  # noqa: BLE001
+        return {"fuel_up": 0.0, "fuel_dn": 0.0, "ratio": 1.0,
+                "peak_up_pct": None, "peak_dn_pct": None}
+    k_hi = int(round(band_pct / 100 / math.log(STEP)))
+    mu = (GRID >= 1) & (GRID <= k_hi)
+    md = (GRID <= -1) & (GRID >= -k_hi)
+    fu = float(np.sum(up[mu]))
+    fd = float(np.sum(dn[md]))
+    pu = [float(GRID[i]) * 0.05 for i in range(len(GRID))
+          if 1 <= GRID[i] <= k_hi and up[i] >= 50.0]
+    pd = [float(-GRID[i]) * 0.05 for i in range(len(GRID))
+          if -k_hi <= GRID[i] <= -1 and dn[i] >= 50.0]
+    return {"fuel_up": fu, "fuel_dn": fd, "ratio": fu / max(fd, 1.0),
+            "peak_up_pct": (min(pu) if pu else None),
+            "peak_dn_pct": (min(pd) if pd else None)}
+
+
 def zonas_tier(series: dict, side: str, prices, lev: int, min_score=5.0, min_len=2) -> list[dict]:
     others = [(l, series[side][l].tolist()) for l in LEVS if l != lev]
     zs = liqmap.zones(series[side][lev].tolist(), list(prices), min_score, min_len, others)
@@ -288,7 +316,8 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
         half_life_h: float = 12.0, verbose: bool = False, ghosts: str = "ignore",
         cascade: str = "off", funding_thr: float = 0.0,
         funding_mode: str = "paying", mtf="none", mtf_mode: str = "off",
-        no_regime: bool = False) -> dict:
+        no_regime: bool = False, squeeze: str = "off",
+        squeeze_ratio: float = 2.0) -> dict:
     mp = Mapa(d, window=int(c.get("range_lookback", 96)) * 5, half_life_h=half_life_h,
               attrib=attrib, min_imb=min_imb, weight_imb=weight_imb, ghosts=ghosts)
     rnd = random.Random(seed)
@@ -321,6 +350,7 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
             continue
         series, _grid = s
         price = float(d["close"][i])
+        sq = squeeze_metrics(series) if squeeze != "off" else None
         prices = mp.grid_prices(i)
         rng_hi = float(d["high"][i - 96:i].max())
         rng_lo = float(d["low"][i - 96:i].min())
@@ -334,6 +364,11 @@ def run(d: dict, c: dict, control: str = "none", max_hold_bars: int = 288,
         for side, name in ((1, "LONG"), (-1, "SHORT")):
             if bias and bias != side:
                 continue
+            if squeeze == "veto" and sq:
+                if side == -1 and sq["ratio"] >= squeeze_ratio:
+                    continue
+                if side == 1 and sq["ratio"] <= 1.0 / squeeze_ratio:
+                    continue
             msc = mtf.score(i, int(d["ts"][i])) if mtf is not None and mtf != "none" else 0.0
             if mtf_mode == "enforce" and mtf not in (None, "none") and abs(msc) >= mtf.thr:
                 if side != (1 if msc > 0 else -1):
@@ -642,6 +677,10 @@ def main() -> int:
     ap.add_argument("--show", type=int, default=0)
     ap.add_argument("--no-regime", action="store_true",
                     help="A/B: desactiva el filtro de regimen (EMA200 1h) para medir su contribucion")
+    ap.add_argument("--squeeze", default="off", choices=["off", "veto"],
+                    help="imán de liquidez 100x: veto del lado con demasiado combustible en contra")
+    ap.add_argument("--squeeze-ratio", type=float, default=2.0,
+                    help="umbral fuel_up/fuel_dn (banda ±3%)")
     ap.add_argument("--fill-through-bp", type=float, default=0.0,
                     help="pb de penetracion del nivel exigidos para dar el fill (0 = simple toque, optimista)")
     ap.add_argument("--daily-loss", action="store_true",
@@ -691,7 +730,8 @@ def main() -> int:
               funding_mode=args.funding_mode, daily_limit_r=daily_limit_r,
               mtf=(MTF(d, c) if args.mtf != "off" else "none"),
               mtf_mode=("enforce" if args.mtf == "enforce" else "shadow"),
-              no_regime=args.no_regime)
+              no_regime=args.no_regime, squeeze=args.squeeze,
+              squeeze_ratio=args.squeeze_ratio)
     if args.mtf != "off":
         thr = args.mtf_thr if args.mtf_thr > 0 else float((c.get("mtf") or {}).get("bias_threshold", 0.25))
         buckets: dict[str, list[dict]] = {"a favor": [], "contra": [], "lateral": []}

@@ -927,6 +927,38 @@ def open_signal(st: dict, sig: dict, c: dict) -> None:
         f"qty={sig['qty']} risk={sig['risk_usd']} rr={sig['rr']} cost_r={sig.get('cost_r')}")
 
 
+def squeeze_of(snap: dict, band_pct: float = 3.0) -> dict:
+    """Imán de liquidez 100x a cada lado del precio (métrica en sombra: no filtra).
+
+    fuel_up = suma de scores short_100 en (0, band_pct] arriba del precio
+    fuel_dn = suma de scores long_100  en [−band_pct, 0) abajo
+    ratio   = fuel_up / max(fuel_dn, 1)
+    peak_up_pct / peak_dn_pct = distancia % del primer pico con score >= 50
+    """
+    try:
+        price = float(snap.get("price") or 0)
+        grid = snap.get("grid") or []
+        ser = snap.get("series") or {}
+        up = ser.get("short_100") or []
+        dn = ser.get("long_100") or []
+        if not price or len(grid) != len(up) or len(grid) != len(dn):
+            return {}
+        hi = price * (1 + band_pct / 100.0)
+        lo = price * (1 - band_pct / 100.0)
+        mu = [i for i, p in enumerate(grid) if price < p <= hi]
+        md = [i for i, p in enumerate(grid) if lo <= p < price]
+        fu = float(sum(up[i] for i in mu))
+        fd = float(sum(dn[i] for i in md))
+        pu = [(grid[i] / price - 1) * 100 for i in mu if up[i] >= 50.0]
+        pd = [(1 - grid[i] / price) * 100 for i in md if dn[i] >= 50.0]
+        return {"fuel_up": round(fu, 1), "fuel_dn": round(fd, 1),
+                "ratio": round(fu / max(fd, 1.0), 2),
+                "peak_up_pct": round(min(pu), 2) if pu else None,
+                "peak_dn_pct": round(min(pd), 2) if pd else None}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def setups(snap: dict, ks: list[list], c: dict, ignore_approach: bool = False) -> list[dict]:
     """Genera LONG abajo y SHORT arriba dentro del rango; el SHORT nunca queda debajo del LONG."""
     rng = price_range(ks, c)
@@ -977,7 +1009,13 @@ def setups(snap: dict, ks: list[list], c: dict, ignore_approach: bool = False) -
     if long_s and short_s:
         if float(short_s["entry"]) <= float(long_s["entry"]) * (1 + gap_pct / 100):
             short_s = None
-    return [x for x in (long_s, short_s) if x]
+    sq = squeeze_of(snap)
+    out = []
+    for x in (long_s, short_s):
+        if x:
+            x["squeeze"] = sq
+            out.append(x)
+    return out
 
 
 def scan(c: dict) -> tuple[dict, list[dict]]:

@@ -392,9 +392,10 @@ def log_hft_touches(sigs: list[dict]) -> None:
             if nuevo:
                 f.write("ts,bar_ts,lado,entry,stop,target,zone_from,zone_to,"
                         "zone_buckets,zone_score,zone_tier,hft_score,hft_state,"
-                        "hft_bar_ts\n")
+                        "hft_bar_ts,sq_ratio,sq_up,sq_down,sq_peak_up\n")
             for s in sigs:
                 z = s.get("zone") or {}
+                sq = s.get("squeeze") or {}
                 row = [
                     ahora, int(s.get("bar_ts") or 0), s.get("side_name"),
                     s.get("entry"), s.get("stop"), s.get("target"),
@@ -403,6 +404,8 @@ def log_hft_touches(sigs: list[dict]) -> None:
                     z.get("buckets", ""), z.get("score", ""), z.get("tier", ""),
                     hf.get("score", ""), hf.get("state", ""),
                     hf.get("bar_ts", ""),
+                    sq.get("ratio", ""), sq.get("fuel_up", ""),
+                    sq.get("fuel_dn", ""), sq.get("peak_up_pct", ""),
                 ]
                 f.write(",".join("" if x is None else str(x) for x in row) + "\n")
     except Exception as exc:  # noqa: BLE001
